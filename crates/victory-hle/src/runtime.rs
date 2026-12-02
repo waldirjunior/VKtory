@@ -271,6 +271,22 @@ pub fn use_console_timers() {
     ahead_of_other_programs();
 }
 
+/// Whether the process runs above normal priority (`VICTORY_PROCESS_PRIORITY`:
+/// `normal`/`0` leaves it as started; `above_normal`/`1` or unset raises it).
+/// Owner: victory-hle runtime; removal: not planned (user option).
+#[cfg(windows)]
+pub(crate) static PROCESS_PRIORITY: crate::env::Switch<bool> =
+    crate::env::Switch::new("VICTORY_PROCESS_PRIORITY", || true, parse_process_priority);
+
+#[cfg(windows)]
+fn parse_process_priority(s: &str) -> Result<bool, String> {
+    match s {
+        "normal" | "0" => Ok(false),
+        "above_normal" | "1" => Ok(true),
+        _ => Err("expected 'normal', '0', 'above_normal', or '1'".to_owned()),
+    }
+}
+
 /// The title's streaming thread runs below normal priority (on the console
 /// nobody else wants its core) and does all of the title's loading: a
 /// program that keeps the processors busy at normal priority (a build, a
@@ -281,7 +297,7 @@ pub fn use_console_timers() {
 #[cfg(windows)]
 fn ahead_of_other_programs() {
     use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+    if !*PROCESS_PRIORITY.get() {
         return;
     }
     // SAFETY: a plain process setting.
@@ -327,5 +343,23 @@ mod tests {
         assert_eq!(t.id, 0x1234_ABCD);
         assert_eq!(t.store_id, "9&C");
         assert_eq!(t.storage_bytes, 1024 << 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_priority_parses_known_values_and_rejects_invalid() {
+        assert_eq!(parse_process_priority("normal"), Ok(false));
+        assert_eq!(parse_process_priority("0"), Ok(false));
+        assert_eq!(parse_process_priority("above_normal"), Ok(true));
+        assert_eq!(parse_process_priority("1"), Ok(true));
+        assert_eq!(
+            PROCESS_PRIORITY.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(true)
+        );
+        assert_eq!(PROCESS_PRIORITY.parse_raw(Ok(" normal ".into())), Ok(false));
+        for bad in ["high", "norml", "2", ""] {
+            let err = PROCESS_PRIORITY.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_PROCESS_PRIORITY"), "{err}");
+        }
     }
 }

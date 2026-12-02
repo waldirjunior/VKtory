@@ -23,6 +23,7 @@
 //! heap or lock); only a crash of our own code is not covered.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
 /// The unix library's call codes and argument block: one definition for both sides.
@@ -125,23 +126,30 @@ fn parse_so_path(raw: Result<String, std::env::VarError>) -> Result<String, Stri
     Ok(so)
 }
 
-/// Reads and validates `VICTORY_UMEM_SO` (the sole reader of the switch, rule 2).
-fn read_so_path() -> Result<String, String> {
+/// Cached, validated value of `VICTORY_UMEM_SO` (populated eagerly by [`validate_switches`]).
+static SO_PATH: OnceLock<String> = OnceLock::new();
+
+/// Reads, validates, and caches `VICTORY_UMEM_SO` (the sole reader of the switch, rule 2).
+fn so_path() -> Result<&'static str, String> {
+    if let Some(path) = SO_PATH.get() {
+        return Ok(path.as_str());
+    }
     // `VICTORY_UMEM_SO`: Unix path to `libvkback_unix.so` loaded through Wine's unixlib
     // interface. Owner: unixgate / vkback-unix. Reason: selects the build folder's
     // `libvkback_unix.so` (`tools/play.sh`, tests) with default `/tmp/libvkback_unix.so`.
     // Removal: not planned (a runtime path, not an A/B switch).
-    parse_so_path(std::env::var(SO_ENV))
+    let parsed = parse_so_path(std::env::var(SO_ENV))?;
+    Ok(SO_PATH.get_or_init(|| parsed).as_str())
 }
 
-/// Validates every environment switch owned by `unixgate` (called eagerly at startup).
+/// Validates and caches every environment switch owned by `unixgate` (called eagerly at startup).
 pub fn validate_switches() -> Result<(), String> {
-    read_so_path().map(|_| ())
+    so_path().map(|_| ())
 }
 
 #[cfg(windows)]
 mod loader {
-    use super::{Dispatcher, UnixLib, nt_unix_path, read_so_path};
+    use super::{Dispatcher, UnixLib, nt_unix_path, so_path};
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
@@ -182,8 +190,8 @@ mod loader {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        let so = read_so_path().unwrap_or_else(|e| panic!("unixgate: {e}"));
-        let name = nt_unix_path(&so)
+        let so = so_path().unwrap_or_else(|e| panic!("unixgate: {e}"));
+        let name = nt_unix_path(so)
             .unwrap_or_else(|| panic!("unixgate: invalid path {so:?} for UNICODE_STRING"));
         let byte_len = (name.len() * 2) as u16;
         let us = UnicodeString {
@@ -230,7 +238,7 @@ mod loader {
             Some(UnixLib {
                 dispatch: std::mem::transmute::<u64, Dispatcher>(dispatch),
                 funcs: res[1],
-                path: so,
+                path: so.to_owned(),
             })
         }
     }

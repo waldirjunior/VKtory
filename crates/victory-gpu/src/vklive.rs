@@ -10,13 +10,12 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use crate::record::WRITTEN;
 use crate::unixgate::codes::{
-    self, Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS,
-    OP_LIVE_STATS, OP_LIVE_WINDOW,
+    self, Call, DONE_RENDERER_STOPPED, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE,
+    OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_STATS, OP_LIVE_WINDOW,
 };
 use crate::unixgate::{self, UnixLib};
-/// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
-const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
 /// 256 KiB, not the 8 MiB it was: a frame's first submissions come after 3-7 MB of list
 /// recording, and with one batch at the Execute the renderer's list stage (vkback
@@ -53,6 +52,13 @@ fn start_watcher() {
                 let st = unsafe { c.call(OP_LIVE_DONE, &mut call) };
                 if st == crate::unixgate::ENDING {
                     return;
+                }
+                if st == 0 && call.ret == DONE_RENDERER_STOPPED {
+                    // This thread has returned from dispatch. Close the gate and let any
+                    // other unix calls return before Wine ends their PE threads.
+                    tracing::error!("vkback live: renderer stopped; ending the title (see vk.log for the renderer error)");
+                    crate::unixgate::close();
+                    std::process::exit(6);
                 }
                 if st != 0 || call.ret < 0 {
                     tracing::warn!(status = st, ret = call.ret, "vkback live: no fences from the unix side; the watcher stops");

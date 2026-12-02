@@ -25,8 +25,6 @@ pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod sections;
-#[cfg(windows)]
-pub mod port_descriptors;
 pub mod list;
 pub mod unixgate;
 pub mod object;
@@ -76,8 +74,6 @@ pub mod shader_cache;
 pub mod signature;
 mod switch;
 pub mod timeline;
-#[cfg(windows)]
-pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 mod upload_wait;

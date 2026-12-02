@@ -56,10 +56,12 @@ pub const OP_LIVE_EVENTS: u32 = 12;
 /// o4 = renderer busy us, o5 = GPU busy us (low 40 bits) | (dispatches << 40).
 pub const OP_LIVE_STATS: u32 = 13;
 /// a0 = pointer to u64[2 * a1] (fence, value) pairs the GPU has reached; waits up to a2 ms for
-/// one. ret = pairs written. A pair whose first word is one of the `DONE_*` tags is no fence:
-/// work the PE side does at that point, in order, before the fences after it. With a1 = 0, returns
-/// counters in o0..=o4.
+/// one. ret = pairs written, or `DONE_RENDERER_STOPPED`. A pair whose first word is one of the
+/// `DONE_*` tags is no fence: work the PE side does at that point, in order, before the fences
+/// after it. With a1 = 0, returns counters in o0..=o4.
 pub const OP_LIVE_DONE: u32 = 14;
+/// `OP_LIVE_DONE` return value when the renderer can no longer reach fences.
+pub const DONE_RENDERER_STOPPED: i64 = -2;
 /// `OP_LIVE_DONE` tag: write the GPU clock (the D3D12 path's) at the address in the second word.
 pub const DONE_STAMP_GPU: u64 = u64::MAX;
 /// `OP_LIVE_DONE` tag: write the system clock at the address in the second word.

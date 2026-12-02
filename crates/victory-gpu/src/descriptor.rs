@@ -122,8 +122,6 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    // Renderer port #2: its record is looked at again with the title's own.
-    crate::port_descriptors::mark(handle);
     // To vkback now.
     #[cfg(windows)]
     if let Some(sent) = &heap.sent {
@@ -144,7 +142,6 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
-        crate::port_descriptors::let_go(self.start);
     }
 }
 
@@ -452,14 +449,15 @@ pub(crate) extern "system" fn copy_simple(_this: This, count: u32, dst: u64, src
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
-        #[cfg(windows)]
         unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
-        // SAFETY: as above.
-        #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+            let (to, from, n) = (dst as *mut u8, src as *const u8, len as usize);
+            // Records the title copies onto themselves are left as they are: no write, so no
+            // fault on a guarded page (`VICTORY_SAME_RECORDS=0`: always copy).
+            let same = crate::toggled!("VICTORY_SAME_RECORDS")
+                && std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
+            if !same {
+                std::ptr::copy(from, to, n);
+            }
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
@@ -575,7 +573,6 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
         #[cfg(windows)]
-        #[cfg(windows)]
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
@@ -587,11 +584,6 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(windows)]
     if heap.sent.is_some() && placed && heap.written.is_none() {
         tracing::warn!(start = format_args!("{start:#x}"), size, "standalone: a placed shader-visible heap without a write watch; records the title copies in are not sent to vkback");
-    }
-    // Renderer port #2: the title's own stores tell this heap's slots.
-    #[cfg(windows)]
-    if placed && visible && desc.kind == VIEWS_KIND {
-        crate::port_descriptors::adopt(start, desc.count);
     }
     #[cfg(windows)]
     if visible {

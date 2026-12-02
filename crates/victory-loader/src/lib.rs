@@ -25,8 +25,6 @@
 mod console_insn;
 mod crash;
 #[cfg(windows)]
-pub mod descriptor_sites;
-#[cfg(windows)]
 mod hooks;
 pub mod prepare;
 pub(crate) mod publish;
@@ -41,8 +39,6 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
-#[cfg(windows)]
-pub mod write_sites;
 #[cfg(windows)]
 mod windows;
 

@@ -19,6 +19,12 @@ pub(crate) const LINEAR_SKIP_REASONS: [&str; 18] = [
 pub(crate) struct InPlace {
     pub(crate) made: u64,
     pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
+    /// Handle -> title address, row pitch, byte length, width, height for images bound in place.
+    pub(crate) layouts: std::collections::HashMap<vk::Image, (u64, u64, u64, u32, u32)>,
+    /// A texcheck readback waiting for its timeline serial (no renderer-thread wait).
+    pub(crate) texcheck: crate::texcheck::InPlacePending,
+    /// SRVs of console-linear textures with mips: views naming one level vs several.
+    pub(crate) mip_views: (u64, u64),
 }
 
 impl VulkanBackend {
@@ -31,7 +37,8 @@ impl VulkanBackend {
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
-                self.tex_in_place.made += 1; self.arena.made(img.image, self.serial);
+                self.tex_in_place.made += 1;
+                self.arena.made(img.image, self.serial);
                 return Ok(img);
             }
         }
@@ -203,7 +210,7 @@ impl VulkanBackend {
             self.tex_in_place.skips[10] += 1;
             return Ok(None);
         }
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { self.tex_in_place.skips[11] += 1; return Ok(None) };
+        let Some(((mem, off, remaining, ty), handle)) = self.tm.as_ref().and_then(|t| Some((t.m.memory_of(address as usize)?, t.m.chunk_handle()))) else { self.tex_in_place.skips[11] += 1; return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             self.tex_in_place.skips[12] += 1;
@@ -213,11 +220,11 @@ impl VulkanBackend {
         // footprint copies into it too, so the destination usage is not conditional on `uav`.
         let usage = if uav { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
         let img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage;
-        // The title's memory is exported (umem::EXPORT, an opaque fd), so the image declares that
+        // The title's memory is external (umem `chunk_handle`: an opaque fd on RADV), so the image declares that
         // handle type (VUID-vkBindImageMemory-memory-02728) and the driver must support it for this
         // image (VUID-VkExportMemoryAllocateInfo-handleTypes-09860). RADV supports it for every linear
         // 2D colour format checked; where a driver does not, the usual (copying) image is made.
-        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(umem::EXPORT);
+        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
         let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(fmt)
             .ty(vk::ImageType::TYPE_2D)
@@ -228,13 +235,13 @@ impl VulkanBackend {
         let mut ext_props = vk::ExternalImageFormatProperties::default();
         let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
         let ext_ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
-            && ext_props.external_memory_properties.compatible_handle_types.contains(umem::EXPORT);
+            && ext_props.external_memory_properties.compatible_handle_types.contains(handle);
         if !ext_ok {
             self.tex_in_place.skips[13] += 1;
             self.note("linear texture not in place: the driver offers no image of the exported handle type", || format!("{w}x{h} fmt {fmt:?}"));
             return Ok(None);
         }
-        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(umem::EXPORT);
+        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
         let ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
@@ -284,6 +291,7 @@ impl VulkanBackend {
                 return Err(e);
             }
             self.count_tiling(&info);
+            self.tex_in_place.layouts.insert(image, (address, pitch, pitch * u64::from(h), w, h));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }

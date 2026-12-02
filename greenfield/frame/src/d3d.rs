@@ -2,6 +2,7 @@
 //! (console variants use the same layouts), decoded from bytes.
 
 use crate::rd::*;
+use std::mem::offset_of;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
@@ -134,36 +135,64 @@ impl ResBarrier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupBarrier {
     Global { sync: [u32; 2], access: [u32; 2] },
-    Texture { resource: u64, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], subresources: [u32; 6] },
+    Texture { resource: u64, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], subresources: [u32; 6], flags: u32 },
     Buffer { resource: u64, sync: [u32; 2], access: [u32; 2], offset: u64, size: u64 },
+}
+
+// D3D12 enhanced barrier layouts written by the recorder.
+#[repr(C)]
+struct GlobalBarrier {
+    sync: [u32; 2],
+    access: [u32; 2],
+}
+
+#[repr(C)]
+struct TextureBarrier {
+    global: GlobalBarrier,
+    layout: [u32; 2],
+    resource: u64,
+    subresources: [u32; 6],
+    flags: u32,
+}
+
+#[repr(C)]
+struct BufferBarrier {
+    global: GlobalBarrier,
+    resource: u64,
+    offset: u64,
+    size: u64,
+}
+
+fn barrier_words<const N: usize>(bytes: &[u8], offset: usize) -> [u32; N] {
+    std::array::from_fn(|i| u32_at(bytes, offset + i * size_of::<u32>()))
 }
 
 impl GroupBarrier {
     /// Sizes by group type (global, texture, buffer).
-    pub const SIZES: [usize; 3] = [16, 64, 40];
+    pub const SIZES: [usize; 3] = [size_of::<GlobalBarrier>(), size_of::<TextureBarrier>(), size_of::<BufferBarrier>()];
     pub fn parse(kind: u32, b: &[u8]) -> Vec<GroupBarrier> {
         let Some(&size) = Self::SIZES.get(kind as usize) else { return Vec::new() };
-        let sync_access = |c: &[u8]| ([u32_at(c, 0), u32_at(c, 4)], [u32_at(c, 8), u32_at(c, 12)]);
         b.chunks_exact(size)
             .map(|c| {
-                let (sync, access) = sync_access(c);
+                let sync = barrier_words(c, offset_of!(GlobalBarrier, sync));
+                let access = barrier_words(c, offset_of!(GlobalBarrier, access));
                 match kind {
                     0 => GroupBarrier::Global { sync, access },
                     1 => GroupBarrier::Texture {
-                        resource: u64_at(c, 24),
+                        resource: u64_at(c, offset_of!(TextureBarrier, resource)),
                         sync,
                         access,
-                        layout: [u32_at(c, 16), u32_at(c, 20)],
-                        subresources: [
-                            u32_at(c, 32),
-                            u32_at(c, 36),
-                            u32_at(c, 40),
-                            u32_at(c, 44),
-                            u32_at(c, 48),
-                            u32_at(c, 52),
-                        ],
+                        layout: barrier_words(c, offset_of!(TextureBarrier, layout)),
+                        subresources: barrier_words(c, offset_of!(TextureBarrier, subresources)),
+                        flags: u32_at(c, offset_of!(TextureBarrier, flags)),
                     },
-                    _ => GroupBarrier::Buffer { resource: u64_at(c, 16), sync, access, offset: u64_at(c, 24), size: u64_at(c, 32) },
+                    _ => GroupBarrier::Buffer {
+                        resource: u64_at(c, offset_of!(BufferBarrier, resource)),
+                        sync,
+                        access,
+                        offset: u64_at(c, offset_of!(BufferBarrier, offset)),
+                        size: u64_at(c, offset_of!(BufferBarrier, size)),
+                    },
                 }
             })
             .collect()
@@ -327,12 +356,6 @@ mod layout {
     #[repr(C)]
     struct ResourceBarrier { kind: u32, flags: u32, union: TransitionBarrier }
     #[repr(C)]
-    struct SubresourceRange { mip: u32, mips: u32, slice: u32, slices: u32, plane: u32, planes: u32 }
-    #[repr(C)]
-    struct TextureBarrier { sync: [u32; 2], access: [u32; 2], layout: [u32; 2], resource: u64, subresources: SubresourceRange, flags: u32 }
-    #[repr(C)]
-    struct BufferBarrier { sync: [u32; 2], access: [u32; 2], resource: u64, offset: u64, size: u64 }
-    #[repr(C)]
     struct Footprint { format: u32, width: u32, height: u32, depth: u32, row_pitch: u32 }
     #[repr(C)]
     struct PlacedFootprint { offset: u64, footprint: Footprint }
@@ -340,6 +363,45 @@ mod layout {
     struct CopyLocation { resource: u64, kind: u32, union: PlacedFootprint }
     #[repr(C)]
     struct Viewport { x: f32, y: f32, w: f32, h: f32, min: f32, max: f32 }
+
+    #[test]
+    fn texture_barriers_keep_flags_and_ignore_tail_padding() {
+        use super::GroupBarrier;
+
+        let mut words = [1u32, 2, 3, 4, 5, 6, 0x1234, 0x5678, 7, 8, 9, 10, 11, 12, 1, 0xffff_ffff];
+        let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        words[14] = 0;
+        bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        let expected = [1, 0].map(|flags| GroupBarrier::Texture {
+            resource: 0x0000_5678_0000_1234,
+            sync: [1, 2],
+            access: [3, 4],
+            layout: [5, 6],
+            subresources: [7, 8, 9, 10, 11, 12],
+            flags,
+        });
+        assert_eq!(GroupBarrier::parse(1, &bytes), expected);
+    }
+
+    /// Global and buffer barriers keep every word (cases from #204).
+    #[test]
+    fn global_and_buffer_barriers_keep_every_word() {
+        use super::GroupBarrier as G;
+        fn words(w: &[u32]) -> Vec<u8> {
+            w.iter().flat_map(|x| x.to_le_bytes()).collect()
+        }
+        assert_eq!(G::parse(0, &words(&[1, 2, 3, 4])), vec![G::Global { sync: [1, 2], access: [3, 4] }]);
+        assert_eq!(
+            G::parse(2, &words(&[1, 2, 3, 4, 0x5566_7788, 0x1122_3344, 0xddee_ff00, 0x99aa_bbcc, 0x0506_0708, 0x0102_0304])),
+            vec![G::Buffer {
+                resource: 0x1122_3344_5566_7788,
+                sync: [1, 2],
+                access: [3, 4],
+                offset: 0x99aa_bbcc_ddee_ff00,
+                size: 0x0102_0304_0506_0708,
+            }]
+        );
+    }
 
     #[test]
     fn offsets_match_the_d3d12_structs() {
@@ -352,8 +414,7 @@ mod layout {
         );
         let t = offset_of!(ResourceBarrier, union);
         assert_eq!((size_of::<ResourceBarrier>(), t, t + offset_of!(TransitionBarrier, subresource), t + offset_of!(TransitionBarrier, before), t + offset_of!(TransitionBarrier, after)), (super::ResBarrier::SIZE, 8, 16, 20, 24));
-        assert_eq!((size_of::<TextureBarrier>(), offset_of!(TextureBarrier, layout), offset_of!(TextureBarrier, resource), offset_of!(TextureBarrier, subresources)), (super::GroupBarrier::SIZES[1], 16, 24, 32));
-        assert_eq!((size_of::<BufferBarrier>(), offset_of!(BufferBarrier, resource), offset_of!(BufferBarrier, offset), offset_of!(BufferBarrier, size)), (super::GroupBarrier::SIZES[2], 16, 24, 32));
+        assert_eq!(super::GroupBarrier::SIZES, [16, 64, 40]);
         let u = offset_of!(CopyLocation, union);
         assert_eq!((offset_of!(CopyLocation, kind), u, u + offset_of!(PlacedFootprint, footprint), u + 8 + offset_of!(Footprint, row_pitch)), (8, 16, 24, 40));
         assert_eq!(size_of::<Viewport>(), super::Viewport::SIZE);

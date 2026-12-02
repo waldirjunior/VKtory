@@ -270,9 +270,9 @@ struct File {
     files: Files,
 }
 
-/// How files are read (`VICTORY_DSTORAGE_IO`).
+/// How files are read (`VICTORY_DSTORAGE_IO`; owner: DirectStorage, removal: once A/B settles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Io {
+pub(crate) enum Io {
     /// `one`: all workers through the one handle, as before. The host does
     /// the reads of a handle one after the other.
     One,
@@ -284,23 +284,28 @@ enum Io {
     Direct,
 }
 
+pub(crate) static IO: crate::env::Switch<Io> =
+    crate::env::Switch::new("VICTORY_DSTORAGE_IO", || Io::Handles, Io::parse);
+
 impl Io {
-    fn chosen() -> Io {
-        static CHOSEN: OnceLock<Io> = OnceLock::new();
-        *CHOSEN.get_or_init(|| {
-            let io = match std::env::var("VICTORY_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok("one") => Io::One,
-                Ok("handles") => Io::Handles,
-                Ok("overlapped") => Io::Overlapped,
-                Ok("direct") => Io::Direct,
-                _ => Io::DEFAULT,
-            };
-            tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
-            io
-        })
+    fn parse(s: &str) -> Result<Io, String> {
+        match s {
+            "one" => Ok(Io::One),
+            "handles" => Ok(Io::Handles),
+            "overlapped" => Ok(Io::Overlapped),
+            "direct" => Ok(Io::Direct),
+            _ => Err("expected one of: one, handles, overlapped, direct".to_owned()),
+        }
     }
 
-    const DEFAULT: Io = Io::Handles;
+    fn chosen() -> Io {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        let io = *IO.get();
+        LOGGED.call_once(|| {
+            tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
+        });
+        io
+    }
 }
 
 /// A file as the workers read it: the handle the title opened, and those
@@ -643,16 +648,11 @@ impl Scheduler {
     }
 }
 
-/// The walls trace (`VICTORY_WALLS_TRACE`): 0 or unset: off; 1: a line for
-/// every read request that fails, with its file; 2: for every request (the
-/// list of a launch's reads, by file and offset, is what a launch with the
-/// first room's walls and one without are compared by).
-fn walls_trace() -> u8 {
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_WALLS_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
-    })
-}
+/// Walls trace (`VICTORY_WALLS_TRACE`: 0..=2; 0/unset off, 1 failed reads, 2 all reads).
+/// Owner: DirectStorage diagnostics; removal: not planned (diagnostic, off by default).
+pub(crate) static WALLS_TRACE: crate::env::Switch<u8> =
+    crate::env::Switch::new("VICTORY_WALLS_TRACE", || 0, parse_walls_trace);
+use crate::env::parse_trace_level as parse_walls_trace;
 
 /// The files opened, by the address of our file object, with their paths
 /// (for the walls trace: a request names its file by that address).
@@ -660,7 +660,7 @@ static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
-    let level = walls_trace();
+    let level = *WALLS_TRACE.get();
     if level == 0 || (level == 1 && result.is_ok()) {
         return;
     }
@@ -985,16 +985,11 @@ struct Read {
     note: Note,
 }
 
-/// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
-/// line for every batch, and for every request whose page list, or whose
-/// pages' mapping, changed when it should not have, or whose bytes another
-/// running request writes too; 2: a line for every request.
-fn trace() -> u8 {
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    })
-}
+/// Streaming trace (`VICTORY_DSTORAGE_TRACE`: 0..=2; 0/unset off, 1 batches/anomalies, 2 all).
+/// Owner: DirectStorage diagnostics; removal: not planned (diagnostic, off by default).
+pub(crate) static TRACE: crate::env::Switch<u8> =
+    crate::env::Switch::new("VICTORY_DSTORAGE_TRACE", || 0, parse_dstorage_trace);
+use crate::env::parse_trace_level as parse_dstorage_trace;
 
 /// When a request was enqueued and submitted, and what its page list held
 /// then (a hash; 0 without a list). Only filled in for the trace, but for
@@ -1011,7 +1006,7 @@ struct Note {
 
 impl Note {
     fn enqueued(request: &Request) -> Note {
-        match trace() {
+        match *TRACE.get() {
             0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
@@ -1024,10 +1019,10 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if *TRACE.get() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
-        if trace() > 0 {
+        if *TRACE.get() > 0 {
             self.at_submit = list_hash(request);
         }
     }
@@ -1053,7 +1048,7 @@ fn list_of(request: &Request) -> Option<Vec<usize>> {
 /// of those lists the title filled in since it enqueued them (its protocol:
 /// most of them; a batch started `early` runs on what they held before).
 fn trace_batch(queue: u64, commands: &[Command], early: bool) {
-    if trace() == 0 {
+    if *TRACE.get() == 0 {
         return;
     }
     let reads = || {
@@ -1094,7 +1089,7 @@ struct Traced {
 
 impl Traced {
     fn start(job: &Job) -> Option<Traced> {
-        if trace() == 0 {
+        if *TRACE.get() == 0 {
             return None;
         }
         let at_start = list_hash(&job.request);
@@ -1151,7 +1146,7 @@ impl Traced {
         // A request of the title's submit: its list is filled in by then,
         // and stays.
         let late = note.at_submit != self.at_start || self.at_start != at_end;
-        if trace() < 2 && !late && !moved && !note.early && result.is_ok() {
+        if *TRACE.get() < 2 && !late && !moved && !note.early && result.is_ok() {
             return;
         }
         let since = |t: Option<std::time::Instant>| t.map_or(0, |t| t.elapsed().as_millis() as u64);
@@ -1697,6 +1692,15 @@ fn into_destination(
     Ok(())
 }
 
+/// Retry count for `into_pages` (`VICTORY_DSTORAGE_RETRIES`, default 12, ~1.5 s).
+/// Owner: DirectStorage streaming; removal: not planned (measured tune default).
+pub(crate) static RETRIES: crate::env::Switch<u32> =
+    crate::env::Switch::new("VICTORY_DSTORAGE_RETRIES", || 12, parse_retries);
+
+fn parse_retries(s: &str) -> Result<u32, String> {
+    s.parse().map_err(|err| format!("{err}"))
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -1714,14 +1718,7 @@ fn into_pages(
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
+    let retries = *RETRIES.get();
     let mut written = timed(Stage::Copy, || super::xmem::write_physical(pages, offset, &data[..n]));
     let mut tries = 0;
     while !written && tries < retries {
@@ -2607,5 +2604,63 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn dstorage_io_parses_known_modes_and_rejects_unknown() {
+        assert_eq!(Io::parse("one"), Ok(Io::One));
+        assert_eq!(Io::parse("handles"), Ok(Io::Handles));
+        assert_eq!(Io::parse("overlapped"), Ok(Io::Overlapped));
+        assert_eq!(Io::parse("direct"), Ok(Io::Direct));
+        assert!(Io::parse("").is_err());
+        assert!(Io::parse("directt").is_err());
+        assert_eq!(
+            IO.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(Io::Handles)
+        );
+        assert_eq!(IO.parse_raw(Ok(" direct ".into())), Ok(Io::Direct));
+        let err = IO.parse_raw(Ok("directt".into())).unwrap_err();
+        assert!(err.contains("VICTORY_DSTORAGE_IO"), "{err}");
+    }
+
+    #[test]
+    fn dstorage_trace_levels_validate_range_zero_to_two() {
+        for (input, expected) in [("0", 0), ("1", 1), ("2", 2)] {
+            assert_eq!(parse_walls_trace(input), Ok(expected));
+            assert_eq!(parse_dstorage_trace(input), Ok(expected));
+        }
+        assert_eq!(
+            WALLS_TRACE.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(0)
+        );
+        assert_eq!(WALLS_TRACE.parse_raw(Ok(" 2 ".into())), Ok(2));
+        assert_eq!(TRACE.parse_raw(Err(std::env::VarError::NotPresent)), Ok(0));
+        assert_eq!(TRACE.parse_raw(Ok(" 1 ".into())), Ok(1));
+        for bad in ["3", "9", "-1", "bogus", ""] {
+            assert!(parse_walls_trace(bad).is_err(), "walls {bad:?}");
+            assert!(parse_dstorage_trace(bad).is_err(), "trace {bad:?}");
+            let err = WALLS_TRACE.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_WALLS_TRACE"), "{err}");
+            let err = TRACE.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_DSTORAGE_TRACE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn dstorage_retries_parses_non_negative_and_rejects_invalid() {
+        assert_eq!(parse_retries("0"), Ok(0));
+        assert_eq!(parse_retries("12"), Ok(12));
+        assert!(parse_retries("-1").is_err());
+        assert!(parse_retries("many").is_err());
+        assert_eq!(
+            RETRIES.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(12)
+        );
+        assert_eq!(RETRIES.parse_raw(Ok(" 0 ".into())), Ok(0));
+        assert_eq!(RETRIES.parse_raw(Ok("12".into())), Ok(12));
+        for bad in ["-1", "many", ""] {
+            let err = RETRIES.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_DSTORAGE_RETRIES"), "{err}");
+        }
     }
 }

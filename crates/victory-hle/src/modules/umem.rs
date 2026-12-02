@@ -593,4 +593,3 @@ pub(crate) fn pool_window(offset: u64, len: usize, missing: impl Fn(u64) -> bool
     }
     Some(p.window + offset as usize)
 }
-

@@ -7,7 +7,8 @@
 //! second what the title's mapping calls cost (`M`, `xmem::map_costs`) and
 //! the scheduler's state (`L`, [`scheduler_line`]), and lines dropped
 //! (`D`). Times are milliseconds since the Unix epoch, stage times
-//! microseconds.
+//! microseconds. Owner: DirectStorage diagnostics; removal: not planned
+//! (diagnostic path, off by default).
 //!
 //! Written by a thread of its own (AGENTS.md rule 31): a caller (the
 //! title's `is_complete` poll and submit among them) only formats its line
@@ -25,11 +26,17 @@ const BACKLOG: usize = 1 << 16;
 /// Lines dropped because the writer fell behind, since the start.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+fn path() -> Option<&'static std::ffi::OsStr> {
+    static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG"))
+        .as_deref()
+}
+
 fn log() -> Option<&'static SyncSender<String>> {
     static LOG: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
     LOG.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
-        let file = std::fs::File::create(&path).ok()?;
+        let path = path()?;
+        let file = std::fs::File::create(path).ok()?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<String>(BACKLOG);
         std::thread::Builder::new()
             .name("dstorage log".into())
@@ -69,8 +76,7 @@ fn log() -> Option<&'static SyncSender<String>> {
 }
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG").is_some())
+    path().is_some()
 }
 
 /// Milliseconds since the Unix epoch.

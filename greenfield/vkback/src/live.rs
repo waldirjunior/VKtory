@@ -166,7 +166,14 @@ pub struct LiveStats {
     pub textures_empty: u64,
     /// Slots written again after a texture-room refusal (`VulkanBackend::retry_slots`).
     pub slots_retried: u64,
+    /// A list read a slot naming a resource the title had already destroyed (`live/slots.rs`).
+    pub destroyed_slot_reads: u64,
 }
+
+/// TASKS "Descriptors read at record time": slot reads checked against title memory at execute time,
+/// and of those the words rewritten since the PE recorded them (`VKB_DESC_REWRITE_CHECK`).
+pub(crate) static DESC_REWRITES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 pub struct Live {
     pub be: VulkanBackend,
@@ -368,7 +375,13 @@ impl Live {
             (self.log)("vkback live: batch() after take_decoder(): the batch is left out");
             return;
         };
-        let d = dec.decode(b.to_vec());
+        let d = match dec.decode(b.to_vec()) {
+            Ok(d) => d,
+            Err(e) => {
+                (self.log)(&format!("vkback live: invalid renderer event batch: {e}"));
+                return;
+            }
+        };
         self.run(&d);
         dec.reuse(d);
         self.decoder = Some(dec);

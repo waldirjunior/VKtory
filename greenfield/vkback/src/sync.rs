@@ -5,6 +5,53 @@
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 
+/// Consolidate staged writes to one buffer before issuing its Vulkan copy. Each byte must
+/// occur in at most one destination region. The later queued write supplies bytes they share,
+/// as it does when writes are applied directly through `queue_write_raw`.
+pub(crate) fn disjoint_staged_regions(regions: &mut Vec<vk::BufferCopy>) -> &[vk::BufferCopy] {
+    let end = |r: &vk::BufferCopy| r.dst_offset + r.size;
+    if regions.windows(2).all(|pair| end(&pair[0]) <= pair[1].dst_offset) {
+        return regions;
+    }
+
+    let mut by_start: Vec<_> = (0..regions.len()).collect();
+    by_start.sort_unstable_by_key(|&i| regions[i].dst_offset);
+    if by_start.windows(2).all(|pair| end(&regions[pair[0]]) <= regions[pair[1]].dst_offset) {
+        return regions;
+    }
+
+    let writes = regions.clone();
+    regions.clear();
+    // At every boundary, the highest original index among active writes is the last writer.
+    let mut active = std::collections::BinaryHeap::<usize>::new();
+    let mut next = 0;
+    let mut at = writes[by_start[0]].dst_offset;
+    loop {
+        while let Some(&i) = by_start.get(next).filter(|&&i| writes[i].dst_offset <= at) {
+            active.push(i);
+            next += 1;
+        }
+        while active.peek().is_some_and(|&i| end(&writes[i]) <= at) {
+            active.pop();
+        }
+        let next_start = by_start.get(next).map(|&i| writes[i].dst_offset);
+        let Some(&latest) = active.peek() else {
+            let Some(start) = next_start else { break };
+            at = start;
+            continue;
+        };
+        let write = &writes[latest];
+        let stop = next_start.map_or(end(write), |start| start.min(end(write)));
+        let src = write.src_offset + (at - write.dst_offset);
+        match regions.last_mut() {
+            Some(r) if end(r) == at && r.src_offset + r.size == src => r.size += stop - at,
+            _ => regions.push(vk::BufferCopy { src_offset: src, dst_offset: at, size: stop - at }),
+        }
+        at = stop;
+    }
+    regions
+}
+
 impl VulkanBackend {
     /// Stages and write accesses of an op class (the source scope of a later barrier).
     pub(crate) fn class_scope(class: &str) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
@@ -181,8 +228,8 @@ impl VulkanBackend {
                             None => by_buf.push((b, vec![c])),
                         }
                     }
-                    for (buf, regions) in by_buf {
-                        self.vk.cmd_copy_buffer(pro, self.stage.buf, buf, &regions);
+                    for (buf, mut regions) in by_buf {
+                        self.vk.cmd_copy_buffer(pro, self.stage.buf, buf, disjoint_staged_regions(&mut regions));
                         self.since.0 |= vk::PipelineStageFlags2::COPY;
                         self.since.1 |= vk::AccessFlags2::TRANSFER_WRITE;
                     }
@@ -309,5 +356,73 @@ impl VulkanBackend {
             .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
         self.sync_stats.barriers += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copy(src_offset: u64, dst_offset: u64, size: u64) -> vk::BufferCopy {
+        vk::BufferCopy { src_offset, dst_offset, size }
+    }
+
+    fn apply(regions: &[vk::BufferCopy]) -> [u8; 64] {
+        let source: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let mut dest = [u8::MAX; 64];
+        for r in regions {
+            let (src, dst, size) = (r.src_offset as usize, r.dst_offset as usize, r.size as usize);
+            dest[dst..dst + size].copy_from_slice(&source[src..src + size]);
+        }
+        dest
+    }
+
+    #[test]
+    fn staged_copies_keep_the_last_write_to_every_byte() {
+        for mut regions in [
+            vec![copy(0, 0, 16), copy(16, 0, 16), copy(32, 0, 16)],
+            vec![copy(0, 12, 16), copy(16, 16, 4), copy(32, 4, 12), copy(48, 36, 8)],
+            vec![copy(0, 20, 20), copy(32, 0, 4), copy(36, 28, 4), copy(40, 24, 4)],
+        ] {
+            let expected = apply(&regions);
+            let disjoint = disjoint_staged_regions(&mut regions);
+            assert!(disjoint.windows(2).all(|pair| pair[0].dst_offset + pair[0].size <= pair[1].dst_offset));
+            assert_eq!(apply(disjoint), expected);
+        }
+    }
+
+    #[test]
+    fn staged_copies_without_conflicts_keep_their_original_order() {
+        let mut regions = vec![copy(0, 20, 8), copy(8, 8, 4), copy(12, 12, 8)];
+        let expected = regions.clone();
+        let actual: Vec<_> = disjoint_staged_regions(&mut regions).iter()
+            .map(|r| (r.src_offset, r.dst_offset, r.size)).collect();
+        assert_eq!(actual, expected.iter().map(|r| (r.src_offset, r.dst_offset, r.size)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[ignore = "GPU required"]
+    fn staged_copies_backed_by_vulkan_match_ordered_writes() {
+        let mut writes = vec![copy(0, 0, 32), copy(32, 16, 16), copy(48, 0, 16)];
+        let expected = apply(&writes);
+        let regions = disjoint_staged_regions(&mut writes);
+        let dev = crate::dev::Dev::new().unwrap();
+        let src = dev.buffer(64, vk::BufferUsageFlags::TRANSFER_SRC, true).unwrap();
+        let dst = dev.buffer(64, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap();
+        let data: [u8; 64] = std::array::from_fn(|i| i as u8);
+        // SAFETY: both host-coherent allocations are 64 bytes and no GPU commands use them yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), src.ptr, 64);
+            std::ptr::write_bytes(dst.ptr, u8::MAX, 64);
+        }
+        dev.one_shot(|cb| {
+            // SAFETY: the source and destination are separate, all regions are in bounds,
+            // and the destination regions are disjoint.
+            unsafe { dev.dev.cmd_copy_buffer(cb, src.buf, dst.buf, regions) };
+        }).unwrap();
+        // SAFETY: the host-coherent destination stays mapped, and one_shot waited on the queue.
+        assert_eq!(unsafe { std::slice::from_raw_parts(dst.ptr, 64) }, expected);
+        dev.free_buf(dst);
+        dev.free_buf(src);
     }
 }

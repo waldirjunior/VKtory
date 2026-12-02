@@ -2,6 +2,15 @@
 
 ## Current state (2026-11-27)
 
+- Live event kinds and call entry numbers share `greenfield/vicrec/src/wire.rs` with the
+  Windows recorder. Both targets compile that definition, so one side cannot assign a number
+  independently of the other.
+
+- **Renderer failure:** the PE fence watcher receives a stopped-renderer result from
+  `OP_LIVE_DONE`. It closes the Unix call gate before ending the process with status 6.
+  The renderer writes the reason to the run log. Tested under Proton with an unusable shader
+  translator, which previously left the title waiting for fences (issue #213).
+
 - This file is the dated log of bringing the live bridge up (2026-11-26 to the morning of
   2026-11-27): recorder hooks, the umem page pool, standalone mode (`VICTORY_VKBACK=2`), the
   first picture, and the black world. The black world's cause was vkback reading every SRV
@@ -14,6 +23,9 @@
 - Lessons still in force: read the D3D12 path first (AGENTS.md rule 9; "Lesson: read the D3D12
   path first" below); diff the decoded ranges each side binds, not the descriptions; run
   standalone with the pool and placement in GTT (`VICTORY_UMEM_POOL_KIND=gtt UMEM_PLACE=gtt`).
+- **The live event stream must be complete:** a short event header, truncated payload, or partial
+  fixed-size slot/write record stops the renderer batch before it reaches `Live::run`; see the
+  2026-12-02 finding below.
 - Not known to be fixed: a failed `queue_submit` bumps the serial and stalls every fence (Fable
   #3, live4 below).
 
@@ -21,6 +33,18 @@ Branch `greenfield/live`: the recorder of `capture/step1-probes` streams its eve
 (the VICREC02 format) into the unix library (`greenfield/wine/vkback-unix`, a
 superset of umem-unix), where `vkback::live::Live` replays them on umem's device
 and shows the present source in its own X11 window.
+
+## Incomplete live event batches (2026-12-02)
+
+- **Solid:** a batch ending in fewer than 13 header bytes, fewer payload bytes than the event
+  declares, or a partial fixed-size SLOTS/WRITTEN record cannot be treated as a valid prefix.
+  The decoder now rejects it; the Unix live list stage logs the malformed batch, stops the renderer,
+  and drains queued batches so the title never waits on the consumer. `Live::batch` logs and drops
+  the malformed batch as well.
+- Proof: `cargo test -p vkback --lib live::liststage::tests` truncates a valid batch at every byte
+  boundary and appends malformed slot/write records after a valid event. The issue's original
+  capture/source was not available locally, so this validates the framing invariant and stop path,
+  not a reproduction of that report.
 
 ## 2026-11-26: first live run (live-vk1)
 

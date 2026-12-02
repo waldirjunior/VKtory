@@ -505,7 +505,6 @@ impl RecordHash {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod record_hash_tests {
     use super::{Few, RecordHash};
 

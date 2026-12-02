@@ -81,23 +81,32 @@ pub struct Decoder {
 impl Decoder {
     /// A batch's events (kind u8, seq u64, len u32, payload, as in `events.bin`) through the list
     /// stage.
-    pub fn decode(&mut self, bytes: Vec<u8>) -> Decoded {
+    pub fn decode(&mut self, bytes: Vec<u8>) -> Result<Decoded, String> {
         let t0 = std::time::Instant::now();
         let mut items = self.item_pool.pop().unwrap_or_default();
         let mut counts = [0u64; 4];
         let mut at = 0;
-        while bytes.len() - at >= 13 {
+        while at < bytes.len() {
+            let remaining = bytes.len() - at;
+            if remaining < 13 {
+                return Err(format!("truncated event header at byte {at}: {remaining} of 13 bytes"));
+            }
             let kind = bytes[at];
             let seq = u64::from_le_bytes(bytes[at + 1..at + 9].try_into().unwrap());
             let len = u32::from_le_bytes(bytes[at + 9..at + 13].try_into().unwrap()) as usize;
-            if bytes.len() - at < 13 + len {
-                break;
+            if remaining - 13 < len {
+                return Err(format!("truncated event {seq} (kind {kind}) at byte {at}: {} of {len} payload bytes", remaining - 13));
+            }
+            if (kind == vicrec::event::SLOTS && !len.is_multiple_of(20))
+                || (kind == vicrec::event::WRITTEN && !len.is_multiple_of(16))
+            {
+                return Err(format!("partial record in event {seq} (kind {kind}) at byte {at}: {len} payload bytes"));
             }
             let range = at + 13..at + 13 + len;
             self.event(kind, seq, &bytes[range.clone()], range, &mut items, &mut counts);
             at += 13 + len;
         }
-        Decoded { bytes, items, counts, took: t0.elapsed() }
+        Ok(Decoded { bytes, items, counts, took: t0.elapsed() })
     }
 
     fn event(&mut self, kind: u8, seq: u64, payload: &[u8], at: Range<usize>, items: &mut Vec<Item>, counts: &mut [u64; 4]) {
@@ -337,7 +346,7 @@ mod tests {
         execute(&mut s, 11, 0x900, &[a, never, b]);
         call(&mut s, 12, Entry::Signal as u16, 0x900, &[0; 16]);
         let mut dec = Decoder::default();
-        let d = dec.decode(s);
+        let d = dec.decode(s).unwrap();
         assert_eq!(d.items.len(), 2);
         let Item::Execute { seq, slots, lists, at } = &d.items[0] else { panic!("the first item is the Execute") };
         assert_eq!((*seq, slots.len()), (11, 5));
@@ -369,7 +378,7 @@ mod tests {
         ev(&mut s, vicrec::event::GONE, 9, &a.to_le_bytes());
         execute(&mut s, 10, 0x900, &[a]);
         let mut dec = Decoder::default();
-        let d = dec.decode(s);
+        let d = dec.decode(s).unwrap();
         let lens: Vec<Option<usize>> = d.items.iter().filter_map(|i| match i {
             Item::Execute { lists, .. } => Some(lists[0].as_ref().map(|l| l.len())),
             _ => None,
@@ -395,7 +404,7 @@ mod tests {
         call(&mut s, 4, Entry::Signal as u16, 0x900, &[0; 16]);
         execute(&mut s, 5, 0x900, &[]);
         let mut dec = Decoder::default();
-        let d = dec.decode(s);
+        let d = dec.decode(s).unwrap();
         let n: Vec<usize> = d.items.iter().filter_map(|i| match i {
             Item::Execute { slots, .. } => Some(slots.len()),
             _ => None,
@@ -404,4 +413,22 @@ mod tests {
         dec.reuse(d);
         assert_eq!(dec.big_pool.len(), 1);
     }
+    #[test]
+    fn a_truncated_batch_is_never_passed_to_the_renderer() {
+        let mut complete = Vec::new();
+        slots(&mut complete, 1, 1);
+        assert!(Decoder::default().decode(complete.clone()).is_ok());
+        for len in 1..complete.len() {
+            let result = Decoder::default().decode(complete[..len].to_vec());
+            assert!(result.is_err(), "accepted a batch truncated at {len}");
+        }
+
+        for (kind, len) in [(vicrec::event::SLOTS, 21), (vicrec::event::WRITTEN, 17)] {
+            let mut partial = complete.clone();
+            ev(&mut partial, kind, 2, &vec![0; len]);
+            let result = Decoder::default().decode(partial);
+            assert!(matches!(result, Err(e) if e.contains("partial record in event 2")));
+        }
+    }
+
 }

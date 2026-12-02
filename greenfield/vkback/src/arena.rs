@@ -62,6 +62,11 @@ pub struct Arena {
     fresh: std::collections::HashMap<vk::Image, u64>,
     /// Title slot addresses held back by `hold_new`, with the serial the GPU must pass first.
     later: Vec<(u64, u64)>,
+    /// The addresses in `later` (`hold_new` inserts, `release` removes): the read path asks whether
+    /// one of them is read while the slot is null.
+    held_new: std::collections::HashSet<u64>,
+    /// The held addresses a slot read touched since the last present (`heldread`).
+    held_read_now: std::collections::HashSet<u64>,
     /// The thread that makes blocks ahead ([`Maker`]), started at the first block asked for ahead.
     maker: Option<Maker>,
     /// Memory types of blocks asked of the maker and not taken yet.
@@ -109,6 +114,45 @@ impl Maker {
 }
 
 impl Arena {
+    /// `hold_new` holds slot `addr` null until the GPU passes `made`: in `later` and `held_new`.
+    pub fn hold(&mut self, addr: u64, made: u64) {
+        self.later.push((addr, made));
+        self.held_new.insert(addr);
+    }
+
+    /// The held slots whose serial the GPU passed (taken out of `later` and `held_new`), as (address, serial).
+    pub fn release(&mut self, done: u64) -> Vec<(u64, u64)> {
+        let (ripe, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.later).into_iter().partition(|&(_, s)| s <= done);
+        // The same slot may be held again while an earlier hold is still pending: it stays held
+        // until the last of its entries is released.
+        let still: std::collections::HashSet<u64> = wait.iter().map(|&(a, _)| a).collect();
+        for (addr, _) in &ripe {
+            if !still.contains(addr) {
+                self.held_new.remove(addr);
+            }
+        }
+        self.later = wait;
+        ripe
+    }
+
+    /// A draw read slot `addr`: counted, and true, while `hold_new` holds it null. The held set is
+    /// empty outside the hold windows, so this is one empty check on the usual read.
+    #[inline]
+    pub fn held_read(&mut self, addr: u64) -> bool {
+        if !self.held_new.contains(&addr) {
+            return false;
+        }
+        crate::heldread::read();
+        self.held_read_now.insert(addr);
+        true
+    }
+
+    /// The present boundary: adds this present's distinct held slots to the total and clears the set.
+    pub fn held_present(&mut self) {
+        crate::heldread::end_present(self.held_read_now.len());
+        self.held_read_now.clear();
+    }
+
     /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
     pub fn made(&mut self, image: vk::Image, serial: u64) {
         self.fresh.insert(image, serial);
@@ -469,7 +513,7 @@ impl crate::VulkanBackend {
         }
         self.write_null_slot(index);
         self.uncache.push(addr);
-        self.arena.later.push((addr, made));
+        self.arena.hold(addr, made);
         true
     }
 
@@ -484,13 +528,17 @@ impl crate::VulkanBackend {
             self.retry_slots.extend(due);
         }
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        let (ripe, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.arena.later).into_iter().partition(|&(_, s)| s <= done);
-        self.arena.later = wait;
+        let ripe = self.arena.release(done);
         self.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
         self.arena.fresh.retain(|_, s| *s > done);
         let retry = std::mem::take(&mut self.retry_slots);
         self.count_remade(crate::remade::Why::Retry, retry.len());
         retry
+    }
+
+    /// The present boundary for `heldread`'s distinct count (called from `Live::present`).
+    pub(crate) fn held_read_present(&mut self) {
+        self.arena.held_present();
     }
 
     /// Image memory from the arena (`arena::Arena::alloc`), waiting for a fresh block when only
@@ -598,5 +646,38 @@ mod tests {
         assert_eq!(r.alloc(256, 4), None);
         r.retire(2);
         assert_eq!(r.alloc(256, 4), Some(512));
+    }
+
+    /// `hold` marks a slot held, `release` takes it out once the timeline passed it, and a read of a
+    /// held slot counts (docs/TASKS.md, "Newly made images show empty for a frame").
+    #[test]
+    fn a_held_slot_counts_reads_until_its_serial_passed() {
+        let before = crate::heldread::reads();
+        let mut a = Arena::default();
+        a.hold(0x1000, 7);
+        assert!(a.held_read(0x1000));
+        assert!(!a.held_read(0x2000));
+        assert_eq!(crate::heldread::reads(), before + 1);
+        // Not ripe: still held, and a read still counts.
+        assert!(a.release(6).is_empty());
+        assert!(a.held_read(0x1000));
+        assert_eq!(crate::heldread::reads(), before + 2);
+        // Ripe: released, so a read no longer counts as held.
+        assert_eq!(a.release(7), vec![(0x1000, 7)]);
+        assert!(!a.held_read(0x1000));
+        assert_eq!(crate::heldread::reads(), before + 2);
+        // The present boundary totals the distinct slots read during it, once.
+        let d0 = crate::heldread::distinct();
+        a.held_present();
+        assert_eq!(crate::heldread::distinct(), d0 + 1);
+        a.held_present();
+        assert_eq!(crate::heldread::distinct(), d0 + 1, "an empty present adds nothing");
+        // A slot held again while its first hold is pending stays held until the last entry goes.
+        a.hold(0x2000, 5);
+        a.hold(0x2000, 7);
+        assert_eq!(a.release(6), vec![(0x2000, 5)]);
+        assert!(a.held_read(0x2000), "still held by the later entry");
+        assert_eq!(a.release(7), vec![(0x2000, 7)]);
+        assert!(!a.held_read(0x2000));
     }
 }

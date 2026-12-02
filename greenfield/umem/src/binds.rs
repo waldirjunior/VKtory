@@ -38,7 +38,8 @@
 //! only under the state lock with nothing pending, so a reader never takes a number without the
 //! lock while a batch it must wait for is unsent (umem-binds.md, "Flushes outside the state lock").
 
-use crate::{bindlog, Memory, Result, State, WIN_SHIFT};
+use crate::{bindlog, content_hash, Memory, Result, Stale, State, WIN_SHIFT};
+use crate::lookup::PAGE;
 use ash::vk;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -119,9 +120,7 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
-    pub(crate) fd: i32,
-    pub(crate) buffer: vk::Buffer,
-    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) raw: crate::RawChunk,
 }
 
 /// Sends the flushes a mapping operation prepared when it returns (`Memory::send_after`).
@@ -260,6 +259,73 @@ fn drop_stale(st: &mut State, s: usize, e: usize) {
 
 
 impl Memory {
+    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges (`State::stale`) that name chunk `id` between
+    /// `from` and `to`, before that memory is freed or handed to another allocation. Queued like any
+    /// unbind, so they go in a flush numbered before the chunk's burial (`bury` forces one after them).
+    pub(crate) fn unbind_stale(&self, st: &mut State, id: u32, from: u64, to: u64) {
+        if st.stale.is_empty() { return; }
+        let hit: Vec<usize> = st.stale.iter()
+            .filter(|(&s, v)| v.chunk == id && v.chunk_off < to && v.chunk_off + (v.end - s) as u64 > from)
+            .map(|(&s, _)| s).collect();
+        for s in hit {
+            // A whole entry is unbound: a part of it outside [from, to) names memory that stays, but
+            // nothing reads an unviewed range, so unbinding more than needed is safe.
+            self.retire_stale(st, s);
+        }
+    }
+
+    /// Unbinds the stale entry at `s` (queued), checking its content sample first if it has one.
+    fn retire_stale(&self, st: &mut State, s: usize) {
+        let Some(v) = st.stale.remove(&s) else { return };
+        st.stats.unbinds_late += 1;
+        if let Some(before) = v.sample {
+            self.check_sample(st, s, &v, before);
+        }
+        let _ = self.queue_bind(st, s, (v.end - s) as u64, vk::DeviceMemory::null(), 0);
+    }
+
+    /// The stray-write detector: the range's bytes, read through a temporary CPU view of its chunk,
+    /// against the hash taken at the unview. A change while no view shows those bytes is a write
+    /// through the stale GPU binding (or another GPU write to that memory): counted and logged. It sees
+    /// writes only (and only in sampled ranges), never reads through a stale binding.
+    fn check_sample(&self, st: &mut State, s: usize, v: &Stale, before: u64) {
+        let Some(c) = st.chunks.get(&v.chunk) else { return };
+        let len = v.end - s;
+        let page = PAGE;
+        let (off, pre) = (v.chunk_off / page * page, (v.chunk_off % page) as usize);
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ, libc::MAP_SHARED, c.fd, off as libc::off_t) };
+        if p == libc::MAP_FAILED { st.stats.stale_checks_failed += 1; return; }
+        let now = unsafe { content_hash((p as *const u8).add(pre), len) };
+        unsafe { libc::munmap(p, len + pre) };
+        st.stats.stale_checks += 1;
+        if now == before { return; }
+        // Shown at another address meanwhile (the title may write it there): not a stray write.
+        let (lo, hi) = (v.chunk_off, v.chunk_off + len as u64);
+        let elsewhere = st.maps.values().any(|m| m.chunk == v.chunk && m.chunk_off < hi && m.chunk_off + m.len > lo);
+        if elsewhere {
+            st.stats.stale_changed_viewed += 1;
+        } else {
+            st.stats.stale_strays += 1;
+            if st.stats.stale_strays <= 16 {
+                self.log(&format!("umem: UMEM_LAZY_UNBIND stray-write detector: {s:#x}+{len:#x} changed while unviewed and shown nowhere ({:.0} ms after its unview): a GPU write through a stale binding?", v.made.elapsed().as_secs_f64() * 1e3));
+            }
+        }
+    }
+
+    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges older than the window (`UMEM_LAZY_UNBIND_MS`):
+    /// an unview is undone on the GPU within that bound, unless a bind of the range replaced it first.
+    pub(crate) fn expire_stale(&self, st: &mut State) {
+        let window = crate::binds::lazy_unbind_window();
+        let now = std::time::Instant::now();
+        while let Some(&(t, s)) = st.stale_age.front() {
+            if now.duration_since(t) < window { break; }
+            st.stale_age.pop_front();
+            // Gone (replaced, unbound) or made again since (then a younger queue entry stands for it).
+            if st.stale.get(&s).is_some_and(|v| v.made == t) {
+                self.retire_stale(st, s);
+            }
+        }
+    }
     fn order(&self) -> &Order { &self.order }
 
     /// Starts umem's bind sender thread (`umem-binds`, once). Why: in the boat cutscenes'
@@ -515,13 +581,13 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, raw: crate::RawChunk) {
         // The flush that carries the unbinds queued so far (sent by the next `send`).
         self.prepare(st, true);
         let o = self.order();
         let after = o.taken.load(Ordering::Acquire);
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, fd, buffer, memory });
+        st.graveyard.push(Dead { after, reader_after, raw });
     }
 
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
@@ -534,16 +600,13 @@ impl Memory {
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
-        st.graveyard.retain(|d| {
-            if d.after > done || d.reader_after > read { return true; }
-            unsafe {
-                libc::close(d.fd);
-                self.device.destroy_buffer(d.buffer, None);
-                self.device.free_memory(d.memory, None);
-            }
-            bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
-            false
-        });
+        let (dead, kept) = std::mem::take(&mut st.graveyard).into_iter().partition(|d| d.after <= done && d.reader_after <= read);
+        st.graveyard = kept;
+        for d in dead {
+            bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.raw.memory)));
+            // SAFETY: the GPU is past the chunk's unbinds and the reader's work, and the graveyard was the last to name it.
+            unsafe { self.free_raw_chunk(d.raw) };
+        }
     }
 
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
@@ -557,11 +620,8 @@ impl Memory {
     /// the state this `Order` was made with.
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            // SAFETY: `d.fd` was returned by `memfd_create` and is not used by another owner here.
-            unsafe { libc::close(d.fd) };
-            // SAFETY: both handles were made by `self.device` and the device is idle per contract.
-            unsafe { self.device.destroy_buffer(d.buffer, None) };
-            unsafe { self.device.free_memory(d.memory, None) };
+            // SAFETY: the device is idle per contract and the graveyard was the last to name the chunk.
+            unsafe { self.free_raw_chunk(d.raw) };
         }
     }
 }

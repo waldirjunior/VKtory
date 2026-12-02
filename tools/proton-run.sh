@@ -11,6 +11,19 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 need "$VKTORY_PROTON/files/bin/wine" "Proton (VKTORY_PROTON)"
 
+# Without a display Wine waits forever at its first window-system call (prefix creation, a D3D12
+# device): run in a headless gamescope. winebus.sys off: its winedevice.exe outlives the wineserver,
+# and gamescope waits for it. gamescope's exit status is not the child's, so the child writes it.
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    command -v gamescope >/dev/null || { echo "no display and no gamescope: Wine would wait forever" >&2; exit 1; }
+    status=$(mktemp)
+    trap 'rm -f "$status"' EXIT
+    VKTORY_STATUS="$status" WINEDLLOVERRIDES="winebus.sys=d;${WINEDLLOVERRIDES:-}" \
+        gamescope --backend headless -- "$0" "$@" || true
+    rc=$(cat "$status")
+    exit "${rc:-1}"
+fi
+
 if [ ! -f "$VKTORY_PREFIX/pfx/system.reg" ]; then
     mkdir -p "$VKTORY_PREFIX"
     STEAM_COMPAT_DATA_PATH="$VKTORY_PREFIX" \
@@ -23,4 +36,10 @@ export WINEPREFIX="$VKTORY_PREFIX/pfx"
 export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;${WINEDLLOVERRIDES:-}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEFSYNC=1
+if [ -n "${VKTORY_STATUS:-}" ]; then
+    rc=0
+    "$VKTORY_PROTON/files/bin/wine" "$@" || rc=$?
+    echo "$rc" > "$VKTORY_STATUS"
+    exit "$rc"
+fi
 exec "$VKTORY_PROTON/files/bin/wine" "$@"

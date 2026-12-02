@@ -3,6 +3,8 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        // The frame's slot reads are done: count the held ones it touched (`heldread`).
+        self.be.held_read_present();
         // Debug trigger files are polled by `triggers.rs`, off this thread; take their bits once. A bit can come
         // from a stat made before this thread removed the file (the work can outlast the 20 ms poll), so each
         // use checks its file again; a probe frame in progress ends at the next present whatever the bits say.
@@ -26,7 +28,7 @@ impl Live {
             let med = v[v.len() / 2];
             let s = &self.stats;
             let line = format!(
-                "vkback live: {:.1} fps, {:.1} ms/frame median ({:.1} ms/frame recording and submitting lists) | lists run {} dropped {} | presents {} shown {} | lag {} MB | pipelines built {} | textures {} empty {} refreshed {} ({} MB) | targets unresolved {} | issues {} | slots retried after a refusal {} | {}",
+                "vkback live: {:.1} fps, {:.1} ms/frame median ({:.1} ms/frame recording and submitting lists) | lists run {} dropped {} | presents {} shown {} | lag {} MB | pipelines built {} | textures {} empty {} refreshed {} ({} MB) | targets unresolved {} | issues {} | slots retried after a refusal {} | {} | {}",
                 1000.0 / med.max(0.001),
                 med,
                 self.gpu_ms / v.len() as f64,
@@ -42,7 +44,7 @@ impl Live {
                 self.be.refreshed.1 >> 20,
                 s.targets_unresolved,
                 self.be.issues.len(),
-                s.slots_retried, self.be.remade.report()
+                s.slots_retried, crate::heldread::report(), self.be.remade.report()
             );
             (self.log)(&line);
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
@@ -52,6 +54,12 @@ impl Live {
             }
             (self.log)(&format!("  events since the last line: slot-read {} list-call {} view-table {} other-call {}; replayed slot reads {} (slot cache hits {}, misses not a view {} of them {} index slots) list calls {}", self.ev_counts[0], self.ev_counts[1], self.ev_counts[2], self.ev_counts[3], self.ev_counts[4], self.ev_counts[6], self.ev_counts[7], self.ev_counts[8], self.ev_counts[5]));
             self.ev_counts = [0; 9];
+            use std::sync::atomic::Ordering::Relaxed;
+            let checked = super::DESC_REWRITES[0].swap(0, Relaxed);
+            let rewritten = super::DESC_REWRITES[1].swap(0, Relaxed);
+            if checked != 0 {
+                (self.log)(&format!("  descriptor words at execute (VKB_DESC_REWRITE_CHECK): checked {}, rewritten since the PE recorded them {}", checked, rewritten));
+            }
             if let Some(t) = self.be.tm.as_ref() {
                 let u = t.m.stats();
                 (self.log)(&format!("  umem so far: {} mappings entered, {} runs of earlier mappings rewritten (span_of upkeep), {} sparse bind flushes ({} binds queued, {} sent after merging); lookups answered 'not mapped' for a mapping caught in a change {}; unviews left bound (UMEM_LAZY_UNBIND) {}, replaced by a bind {}, unbound later {}; stray-write detector checks {} (failed {}), changed while shown elsewhere {}, changed while shown nowhere {}; bind log lines dropped {}", u.maps_entered, u.run_updates, u.bind_flushes, u.binds_queued, u.binds_sent, u.lookup_busy, u.unbinds_left, u.unbinds_saved, u.unbinds_late, u.stale_checks, u.stale_checks_failed, u.stale_changed_viewed, u.stale_strays, umem::bindlog_dropped()));
@@ -80,7 +88,7 @@ impl Live {
                 let [lin, sw, xor, other, xor_mem] = self.be.tex_tiling;
                 let w = &self.be.texw;
                 let (shared_n, shared_mb) = self.be.shared_same_desc();
-                (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {}); shared targets: same description {} ({} MB), displaced {}; not in place: {}", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.tex_in_place.made, frame::texture::detile_errors(), self.be.byte_run_fills.0, self.be.byte_run_fills.1, self.be.pipe_stats.0, self.be.pipe_stats.1, self.be.placed_gone, self.be.held_refills, self.be.at_zero.0, self.be.at_zero.1, self.be.at_zero.2, self.be.base_images, self.be.base_replaced, self.be.min_lod_views, self.be.let_go.0, self.be.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now(), shared_n, shared_mb, self.be.targets.displaced(), self.be.linear_skip_report()));
+                (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {}); shared targets: same description {} ({} MB), displaced {}; mip-linear views: one level {}, several {}; not in place: {}", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.tex_in_place.made, frame::texture::detile_errors(), self.be.byte_run_fills.0, self.be.byte_run_fills.1, self.be.pipe_stats.0, self.be.pipe_stats.1, self.be.placed_gone, self.be.held_refills, self.be.at_zero.0, self.be.at_zero.1, self.be.at_zero.2, self.be.base_images, self.be.base_replaced, self.be.min_lod_views, self.be.let_go.0, self.be.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now(), shared_n, shared_mb, self.be.targets.displaced(), self.be.tex_in_place.mip_views.0, self.be.tex_in_place.mip_views.1, self.be.linear_skip_report()));
                 (self.log)(&self.be.life_report());
             }
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
@@ -150,6 +158,10 @@ impl Live {
                 self.be.gpu_prof_start();
                 self.gpuprof = true;
                 self.frec_window = arm.start;
+            }
+            // An in-place texcheck pass compares its buffered readbacks here, once the GPU is done.
+            for line in self.be.texcheck_inplace_poll() {
+                (self.log)(&line);
             }
             // `<shot>.texcheck`: the texture contents against title memory now (`texcheck`).
             let tc = base.with_extension("texcheck");

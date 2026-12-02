@@ -1845,7 +1845,7 @@ const GROUP: usize = 64;
 /// queue once at a time. In a bench (60,000 views, five threads changing
 /// protections) one thread mapped 1,500 pages a second, eight 30,000.
 fn side_by_side() -> usize {
-    match asked_threads() {
+    match *MAP_THREADS.get() {
         Some(n) => n,
         None if BUSY.2.load(Ordering::Relaxed) => WIDE,
         None => 1,
@@ -1856,15 +1856,13 @@ fn side_by_side() -> usize {
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
 
-/// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
-fn asked_threads() -> Option<usize> {
-    static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
-        match std::env::var("VICTORY_MAP_THREADS") {
-            Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
-        }
-    });
-    *ASKED
+/// `VICTORY_MAP_THREADS`: `auto` (`None`) or `1..=32` (default 8).
+/// Owner: `xmem` page mapping; removal: not planned (measured tune default).
+pub(crate) static MAP_THREADS: crate::env::Switch<Option<usize>> =
+    crate::env::Switch::new("VICTORY_MAP_THREADS", || Some(8), parse_map_threads);
+
+fn parse_map_threads(s: &str) -> Result<Option<usize>, String> {
+    crate::env::parse_auto_or_range(s, 1, 32)
 }
 
 /// Of the window under way: when it began, the nanoseconds spent mapping in
@@ -1906,7 +1904,7 @@ impl Drop for Busy {
         if was != is {
             BUSY.2.store(is, Ordering::Relaxed);
             static SAID: AtomicU64 = AtomicU64::new(0);
-            if asked_threads().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            if MAP_THREADS.get().is_none() && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
                 tracing::info!(
                     "title pages are mapped by {} (VICTORY_MAP_THREADS): {:.0} ms of the last {:.0} ms went into mapping calls",
                     if is { "several threads" } else { "the caller alone" },
@@ -3452,5 +3450,26 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn map_threads_parses_auto_and_range_and_rejects_invalid() {
+        assert_eq!(parse_map_threads("auto"), Ok(None));
+        assert_eq!(parse_map_threads("1"), Ok(Some(1)));
+        assert_eq!(parse_map_threads("8"), Ok(Some(8)));
+        assert_eq!(parse_map_threads("32"), Ok(Some(32)));
+        assert!(parse_map_threads("0").is_err());
+        assert!(parse_map_threads("33").is_err());
+        assert!(parse_map_threads("bogus").is_err());
+        assert!(parse_map_threads("").is_err());
+        assert_eq!(
+            MAP_THREADS.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(Some(8))
+        );
+        assert_eq!(MAP_THREADS.parse_raw(Ok(" auto ".into())), Ok(None));
+        for bad in ["bogus", "0", "33", ""] {
+            let err = MAP_THREADS.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_MAP_THREADS"), "{err}");
+        }
     }
 }

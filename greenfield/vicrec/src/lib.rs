@@ -4,8 +4,8 @@
 //!
 //! Format definitions are copied from the user's own capture branch
 //! (`<capture checkout>`, `capture/step1-probes`):
-//! - `event`: `crates/victory-gpu/src/record.rs` (kinds, entries, framing,
-//!   `each_event`),
+//! - `event`: event framing from `record.rs`, with kinds and entry numbers
+//!   shared with the recorder through `wire.rs`,
 //! - `memfile`: `snapshot.rs` (`memory.bin`, `VICMEM01/02`),
 //! - `regions`: `probe.rs` (`regions.txt`),
 //! - `pipeline`: `replay.rs` (`CreatePipeline` argument layout).

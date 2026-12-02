@@ -2,6 +2,7 @@
 //! plays, 48 kHz stereo 16-bit, through process loopback: our own process
 //! tree only, never the rest of the host's mix. Stretches where nothing was
 //! played are written as silence, so the file keeps real time.
+//! Owner: audio diagnostics; removal: not planned (diagnostic, off by default).
 //!
 //! The recorder runs in a child copy of this executable: an audio client
 //! in the title's process raises that process's timer resolution, which
@@ -48,6 +49,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 /// Names the process to record, in the recorder's environment.
 const TARGET: &str = "VICTORY_AUDIO_CAPTURE_OF";
 
+fn output_path() -> Option<&'static std::ffi::OsStr> {
+    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("VICTORY_AUDIO_CAPTURE"))
+        .as_deref()
+}
+
 /// Starts the recorder if `VICTORY_AUDIO_CAPTURE` names a file. With this
 /// module's debug log, also logs once a second what a `Sleep(1)` takes in
 /// this process (the title's millisecond waits get the same).
@@ -66,7 +73,7 @@ pub fn start() {
                 }
             });
     }
-    if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some()
+    if output_path().is_some()
         && let Err(e) = std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
                 .env(TARGET, std::process::id().to_string())
@@ -82,11 +89,11 @@ pub fn start() {
 pub fn child() -> bool {
     let (Some(pid), Some(path)) = (
         std::env::var(TARGET).ok().and_then(|p| p.parse().ok()),
-        std::env::var_os("VICTORY_AUDIO_CAPTURE"),
+        output_path(),
     ) else {
         return false;
     };
-    if let Err(e) = record(pid, Path::new(&path)) {
+    if let Err(e) = record(pid, Path::new(path)) {
         tracing::warn!("audio capture stopped: {e}");
     }
     true

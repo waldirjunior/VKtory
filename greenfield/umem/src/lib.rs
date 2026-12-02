@@ -6,6 +6,7 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+mod driver;
 mod freelist;
 pub mod lookup;
 mod bindlog;
@@ -15,13 +16,18 @@ pub mod memreport;
 pub mod census;
 pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
+mod alloc;
 mod binds;
 pub mod switches;
 mod mapping;
 pub mod loud;
 pub mod timeline;
+mod warn;
+/// Where a warning line goes (vkback's log) and our own slow CPU reads of VRAM, counted per caller.
+pub use warn::{set_warn_sink, slow_read, warn};
 
 use ash::vk;
+use driver::Driver;
 use freelist::FreeList;
 use lookup::{Lookup, RecordData, ADDR_LIMIT, PAGE};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -404,6 +410,7 @@ impl State {
 
 pub struct Memory {
     cfg: Config,
+    drv: Driver,
     _entry: ash::Entry,
     instance: ash::Instance,
     pdev: vk::PhysicalDevice,
@@ -430,50 +437,6 @@ pub struct Memory {
     /// for the title's mapping thread, which holds it through mmap/munmap; streaming.md).
     held: [std::sync::atomic::AtomicU64; 3],
     used: [std::sync::atomic::AtomicU64; 3],
-}
-
-/// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
-/// warning, when that was.
-static SLOW_READS: Mutex<Vec<(&'static str, u64, Option<std::time::Instant>)>> = Mutex::new(Vec::new());
-/// Where the warnings go (stderr until set).
-static WARN_SINK: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
-
-/// Sends the slow-read warnings to `f` (vkback: its log).
-pub fn set_warn_sink(f: Box<dyn Fn(&str) + Send + Sync>) {
-    let _ = WARN_SINK.set(f);
-}
-
-/// Counts `len` bytes of a CPU read of VRAM/GTT-WC by `caller`; warns once per caller per 5 s:
-/// "CPU read of VRAM: X MB by <caller>". Returns the warning when one is due (tests).
-pub fn slow_read(caller: &'static str, len: u64) -> Option<String> {
-    let mut v = crate::lockwait::lock(&SLOW_READS).unwrap_or_else(|e| e.into_inner());
-    let i = match v.iter().position(|e| e.0 == caller) {
-        Some(i) => i,
-        None => {
-            v.push((caller, 0, None));
-            v.len() - 1
-        }
-    };
-    let e = &mut v[i];
-    e.1 += len;
-    let now = std::time::Instant::now();
-    if e.2.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
-        return None;
-    }
-    let line = format!("WARN CPU read of VRAM: {:.1} MB by {caller} (VRAM/write-combined GTT reads at 0.02-0.16 GB/s)", e.1 as f64 / 1048576.0);
-    e.1 = 0;
-    e.2 = Some(now);
-    drop(v);
-    warn(&line);
-    Some(line)
-}
-
-/// One line to the warn sink (vkback: its log), or stderr before one is set.
-pub fn warn(line: &str) {
-    match WARN_SINK.get() {
-        Some(f) => f(line),
-        None => eprintln!("{line}"),
-    }
 }
 
 fn os_err() -> Error { Error::Os(std::io::Error::last_os_error()) }
@@ -544,24 +507,23 @@ impl Memory {
             };
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
-            for need in [ash::khr::external_memory_fd::NAME] {
-                if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
-            }
-            // The title windows are sparse buffers that bind exported chunks (`window`): the driver
-            // must offer the export (`EXPORT`) for that kind of buffer. Deliberately unhandled otherwise
+            let drv = Driver::of();
+            if !has(drv.ext()) { return Err(Error::Setup(format!("missing device extension {:?}", drv.ext()))); }
+            // The title windows are sparse buffers that bind the chunks (`window`): the driver
+            // must offer their handle type (`Driver::handle`) for that kind of buffer. Deliberately unhandled otherwise
             // (AGENTS.md rule 36): binding exported memory into a buffer without it is invalid.
             {
                 let (flags, usage) = window_kind();
                 let info = vk::PhysicalDeviceExternalBufferInfo::default().flags(flags).usage(usage)
-                    .handle_type(EXPORT);
+                    .handle_type(drv.handle());
                 let mut props = vk::ExternalBufferProperties::default();
                 instance.get_physical_device_external_buffer_properties(pdev, &info, &mut props);
-                if !props.external_memory_properties.compatible_handle_types.contains(EXPORT) {
-                    return Err(Error::Setup("the driver offers no opaque-fd export for sparse buffers (the title windows): deliberately unhandled".into()));
+                if !props.external_memory_properties.compatible_handle_types.contains(drv.handle()) {
+                    return Err(Error::Setup(format!("the driver offers no {:?} memory for sparse buffers (the title windows): deliberately unhandled", drv.handle())));
                 }
             }
             let has_budget = has(ash::ext::memory_budget::NAME);
-            let mut exts = vec![ash::khr::external_memory_fd::NAME.as_ptr()];
+            let mut exts = vec![drv.ext().as_ptr()];
             if has_budget { exts.push(ash::ext::memory_budget::NAME.as_ptr()); }
             let va_report = va_report && has(ash::ext::device_address_binding_report::NAME);
             if va_report { exts.push(ash::ext::device_address_binding_report::NAME.as_ptr()); }
@@ -713,7 +675,7 @@ impl Memory {
             instance.get_physical_device_properties2(pdev, &mut p2);
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
+                cfg, drv, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, present_wait, sparse_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(),
             })
@@ -730,6 +692,12 @@ impl Memory {
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
     /// VK_KHR_present_id and VK_KHR_present_wait are enabled (vkback's display-interval trace).
     pub fn has_present_wait(&self) -> bool { self.present_wait }
+    /// The device address asked for title address 0.
+    pub fn bias_request(&self) -> u64 { self.drv.bias }
+    /// The chunks' external memory handle type (an image bound over a chunk declares it too).
+    pub fn chunk_handle(&self) -> vk::ExternalMemoryHandleTypeFlags { self.drv.handle() }
+    /// The kind a request for `kind` is placed in.
+    pub fn placed(&self, kind: Kind) -> Kind { self.drv.placed(kind) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
     pub fn has_conservative(&self) -> bool {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
@@ -798,38 +766,6 @@ impl Memory {
 
     fn log(&self, s: &str) { (self.cfg.log)(s) }
 
-    pub fn budget(&self, kind: Kind) -> Budget {
-        let mut b = self.heap_budget(kind);
-        b.held = self.held[kind.index()].load(Relaxed);
-        b.used = self.used[kind.index()].load(Relaxed);
-        b
-    }
-
-    fn heap_budget(&self, kind: Kind) -> Budget {
-        unsafe {
-            let h = self.heaps[kind.index()] as usize;
-            let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut bud);
-            self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2);
-            let size = p2.memory_properties.memory_heaps[h].size;
-            if self.has_budget {
-                Budget { heap_size: size, heap_budget: bud.heap_budget[h], heap_usage: bud.heap_usage[h], ..Default::default() }
-            } else {
-                Budget { heap_size: size, heap_budget: size, heap_usage: 0, ..Default::default() }
-            }
-        }
-    }
-
-    /// Would one more buffer object of `size` fit the policy for `kind`?
-    fn can_grow(&self, kind: Kind, size: u64) -> bool {
-        if kind != Kind::Vram { return true; }
-        if let Some(l) = self.cfg.vram_limit {
-            if self.held[0].load(Relaxed) + size > l { return false; }
-        }
-        let b = self.heap_budget(kind);
-        b.heap_budget.saturating_sub(b.heap_usage) >= size + self.cfg.vram_headroom
-    }
-
     /// # Safety
     ///
     /// `st` must be the state this `Memory` owns and held by the caller; the new chunk is entered
@@ -853,18 +789,19 @@ impl Memory {
         let _t = crate::span!("vk new_chunk");
         let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
         let ty = self.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
+        let handle = self.drv.handle();
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let mut exp = vk::ExportMemoryAllocateInfo::default().handle_types(EXPORT);
+        let mut exp = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
         // SAFETY: `ty` was checked against this device's types, the export and address flags are
         // enabled features, and the allocation is owned by `self` until freed.
         let memory = unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
             .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None) }
             .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
                 { Error::OutOfMemory(kind) } else { e.into() })?;
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(EXPORT);
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
         use vk::BufferUsageFlags as U;
         // SAFETY: the usage bits are supported by this device and the external-memory info names
-        // the export handle type enabled at creation.
+        // the chunks' handle type enabled at creation.
         let buffer = match unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
             .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
                 | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
@@ -885,9 +822,9 @@ impl Memory {
         if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } { return Err(fail(e.into())); }
         // SAFETY: the buffer was created with SHADER_DEVICE_ADDRESS usage and `device_address` is enabled.
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        // SAFETY: `memory` was allocated with the `EXPORT` handle type and is still owned here.
+        // SAFETY: `memory` was allocated with the export handle type and is still owned here.
         let fd = match unsafe { self.fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory)
-            .handle_type(EXPORT)) } {
+            .handle_type(handle)) } {
             Ok(fd) => fd,
             Err(e) => return Err(fail(e.into())),
         };
@@ -901,12 +838,13 @@ impl Memory {
         Ok(RawChunk { memory, buffer, fd, device_address: da })
     }
 
-    /// Frees a chunk made by [`Self::make_chunk`] that was never booked (no mapping, bind or GPU use named it).
+    /// Frees a chunk's objects: one made by [`Self::make_chunk`] and never booked (no mapping, bind or GPU use
+    /// named it), or a buried one the GPU is done with (`reap`).
     ///
     /// # Safety
     ///
-    /// `raw` must come from `make_chunk` on this device and not have been entered, bound or mapped
-    /// anywhere: closing the fd invalidates the dma-buf mapping.
+    /// `raw` must come from `make_chunk` on this device, and no mapping, bind or GPU use may name it
+    /// any more: closing the fd invalidates the dma-buf mapping.
     pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk) {
         // SAFETY: `fd` is the dma-buf from this chunk and no mapping uses it per contract.
         unsafe { libc::close(raw.fd) };
@@ -939,168 +877,23 @@ impl Memory {
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
             // SAFETY: the chunk was just removed from `st`, so nothing else can name it.
-            unsafe { self.bury(st, c.fd, c.buffer, c.memory) };
+            unsafe { self.bury(st, RawChunk { memory: c.memory, buffer: c.buffer, fd: c.fd, device_address: c.device_address }) };
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
         }
     }
 
-    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges (`State::stale`) that name chunk `id` between
-    /// `from` and `to`, before that memory is freed or handed to another allocation. Queued like any
-    /// unbind, so they go in a flush numbered before the chunk's burial (`bury` forces one after them).
-    fn unbind_stale(&self, st: &mut State, id: u32, from: u64, to: u64) {
-        if st.stale.is_empty() { return; }
-        let hit: Vec<usize> = st.stale.iter()
-            .filter(|(&s, v)| v.chunk == id && v.chunk_off < to && v.chunk_off + (v.end - s) as u64 > from)
-            .map(|(&s, _)| s).collect();
-        for s in hit {
-            // A whole entry is unbound: a part of it outside [from, to) names memory that stays, but
-            // nothing reads an unviewed range, so unbinding more than needed is safe.
-            self.retire_stale(st, s);
-        }
-    }
-
-    /// Unbinds the stale entry at `s` (queued), checking its content sample first if it has one.
-    fn retire_stale(&self, st: &mut State, s: usize) {
-        let Some(v) = st.stale.remove(&s) else { return };
-        st.stats.unbinds_late += 1;
-        if let Some(before) = v.sample {
-            self.check_sample(st, s, &v, before);
-        }
-        let _ = self.queue_bind(st, s, (v.end - s) as u64, vk::DeviceMemory::null(), 0);
-    }
-
-    /// The stray-write detector: the range's bytes, read through a temporary CPU view of its chunk,
-    /// against the hash taken at the unview. A change while no view shows those bytes is a write
-    /// through the stale GPU binding (or another GPU write to that memory): counted and logged. It sees
-    /// writes only (and only in sampled ranges), never reads through a stale binding.
-    fn check_sample(&self, st: &mut State, s: usize, v: &Stale, before: u64) {
-        let Some(c) = st.chunks.get(&v.chunk) else { return };
-        let len = v.end - s;
-        let page = PAGE;
-        let (off, pre) = (v.chunk_off / page * page, (v.chunk_off % page) as usize);
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ, libc::MAP_SHARED, c.fd, off as libc::off_t) };
-        if p == libc::MAP_FAILED { st.stats.stale_checks_failed += 1; return; }
-        let now = unsafe { content_hash((p as *const u8).add(pre), len) };
-        unsafe { libc::munmap(p, len + pre) };
-        st.stats.stale_checks += 1;
-        if now == before { return; }
-        // Shown at another address meanwhile (the title may write it there): not a stray write.
-        let (lo, hi) = (v.chunk_off, v.chunk_off + len as u64);
-        let elsewhere = st.maps.values().any(|m| m.chunk == v.chunk && m.chunk_off < hi && m.chunk_off + m.len > lo);
-        if elsewhere {
-            st.stats.stale_changed_viewed += 1;
-        } else {
-            st.stats.stale_strays += 1;
-            if st.stats.stale_strays <= 16 {
-                self.log(&format!("umem: UMEM_LAZY_UNBIND stray-write detector: {s:#x}+{len:#x} changed while unviewed and shown nowhere ({:.0} ms after its unview): a GPU write through a stale binding?", v.made.elapsed().as_secs_f64() * 1e3));
-            }
-        }
-    }
-
-    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges older than the window (`UMEM_LAZY_UNBIND_MS`):
-    /// an unview is undone on the GPU within that bound, unless a bind of the range replaced it first.
-    pub(crate) fn expire_stale(&self, st: &mut State) {
-        let window = crate::binds::lazy_unbind_window();
-        let now = std::time::Instant::now();
-        while let Some(&(t, s)) = st.stale_age.front() {
-            if now.duration_since(t) < window { break; }
-            st.stale_age.pop_front();
-            // Gone (replaced, unbound) or made again since (then a younger queue entry stands for it).
-            if st.stale.get(&s).is_some_and(|v| v.made == t) {
-                self.retire_stale(st, s);
-            }
-        }
-    }
-
-    /// One piece (<= max_bo): suballocate from a chunk, or a dedicated BO if big.
-    ///
-    /// # Safety
-    ///
-    /// `st` must be held. The caller must price `len` with `can_grow` before this call and release
-    /// the returned piece with `free_piece` once no mapping or GPU use names it.
-    unsafe fn alloc_piece(&self, st: &mut State, kind: Kind, len: u64) -> Result<(u32, u64)> {
-        let align = if len >= 64 * KIB { 64 * KIB } else { PAGE };
-        let chunk_size = self.cfg.chunk_size.min(self.max_bo);
-        if len <= chunk_size / 2 {
-            for &id in &st.by_kind[kind.index()] {
-                let c = st.chunks.get_mut(&id).unwrap();
-                if c.dedicated { continue; }
-                if let Some(off) = c.free.alloc(len, align) { return Ok((id, off)); }
-            }
-            let size = chunk_size;
-            if !self.can_grow(kind, size) { return Err(Error::OutOfMemory(kind)); }
-            // SAFETY: `can_grow` passed just above and the chunk is entered into `st` under the lock.
-            let id = unsafe { self.new_chunk(st, kind, size, false) }?;
-            let off = st.chunks.get_mut(&id).unwrap().free.alloc(len, align).unwrap();
-            Ok((id, off))
-        } else {
-            if !self.can_grow(kind, len) { return Err(Error::OutOfMemory(kind)); }
-            // SAFETY: `can_grow` passed just above and the dedicated chunk is entered into `st`.
-            let id = unsafe { self.new_chunk(st, kind, len, true) }?;
-            st.chunks.get_mut(&id).unwrap().free.alloc(len, PAGE).unwrap();
-            Ok((id, 0))
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `st` must be held, and `(id, off, len)` must name a piece returned by `alloc_piece` that no
-    /// mapping or GPU use still names; `unbind_stale` flushes unbinds before a chunk is destroyed.
-    unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
-        self.unbind_stale(st, id, off, off + len);
-        let c = st.chunks.get_mut(&id).unwrap();
-        c.free.free(off, len);
-        let empty = c.free.free_bytes() == c.size;
-        let dedicated = c.dedicated;
-        let kind = c.kind;
-        if empty {
-            let others = st.by_kind[kind.index()].iter().filter(|&&x| x != id).count();
-            if dedicated || others > 0 {
-                // SAFETY: the piece is empty, so the whole chunk has no live users.
-                unsafe { self.destroy_chunk(st, id) };
-            }
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `st` must be held; the returned extents must be freed with `free_piece` by the caller, and
-    /// each piece's `can_grow` contract must hold before `alloc_piece` is called.
-    unsafe fn alloc_extents(&self, st: &mut State, kind: Kind, len: u64) -> Result<Vec<ExtentState>> {
-        let mut out: Vec<ExtentState> = Vec::new();
-        let mut off = 0;
-        while off < len {
-            let n = (len - off).min(self.max_bo);
-            // SAFETY: `n <= len` was already priced by the caller via `can_grow`.
-            match unsafe { self.alloc_piece(st, kind, n) } {
-                Ok((chunk, chunk_off)) => out.push(ExtentState { block_off: off, len: n, chunk, chunk_off }),
-                Err(e) => {
-                    for x in out {
-                        self.used[kind.index()].fetch_sub(x.len, Relaxed);
-                        // SAFETY: these pieces were made by `alloc_piece` above and have no other users.
-                        unsafe { self.free_piece(st, x.chunk, x.chunk_off, x.len) };
-                    }
-                    return Err(e);
-                }
-            }
-            self.used[kind.index()].fetch_add(n, Relaxed);
-            off += n;
-        }
-        Ok(out)
-    }
-
     /// Window (sparse buffer) covering a title address, created on first use.
     fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
-        let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
+        let want = self.drv.bias.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
         let (flags, usage) = window_kind();
-        // The chunks bound into this window are exported (`EXPORT`, `make_chunk`), so a sparse
-        // bind of that memory needs the window to declare the same handle type
+        // The chunks bound into this window are external memory (`Driver::handle`, `make_chunk`), so a
+        // sparse bind of that memory needs the window to declare the same handle type
         // (VUID-VkSparseMemoryBind-memory-02730). That the driver offers it is checked at setup.
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(EXPORT);
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(self.drv.handle());
         let ci = vk::BufferCreateInfo::default().size(WIN_SIZE).flags(flags).usage(usage)
             .push_next(&mut cap).push_next(&mut ext);
         let buffer = unsafe { self.device.create_buffer(&ci, None)? };
@@ -1422,16 +1215,6 @@ impl Drop for Memory {
             bindlog::detach(&self.instance);
             self.instance.destroy_instance(None);
         }
-    }
-}
-
-#[cfg(test)]
-mod slow_read_tests {
-    #[test]
-    fn warns_once_per_caller_per_five_seconds() {
-        assert!(super::slow_read("test caller a", 3 << 20).is_some_and(|l| l.contains("3.0 MB by test caller a")));
-        assert!(super::slow_read("test caller a", 1 << 20).is_none());
-        assert!(super::slow_read("test caller b", 1 << 20).is_some());
     }
 }
 
