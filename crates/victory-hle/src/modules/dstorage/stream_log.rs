@@ -25,11 +25,16 @@ const BACKLOG: usize = 1 << 16;
 /// Lines dropped because the writer fell behind, since the start.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+fn path() -> Option<&'static std::ffi::OsStr> {
+    static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG")).as_deref()
+}
+
 fn log() -> Option<&'static SyncSender<String>> {
     static LOG: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
     LOG.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
-        let file = std::fs::File::create(&path).ok()?;
+        let path = path()?;
+        let file = std::fs::File::create(path).ok()?;
         let (tx, rx) = std::sync::mpsc::sync_channel::<String>(BACKLOG);
         std::thread::Builder::new()
             .name("dstorage log".into())
@@ -69,8 +74,7 @@ fn log() -> Option<&'static SyncSender<String>> {
 }
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG").is_some())
+    path().is_some()
 }
 
 /// Milliseconds since the Unix epoch.

@@ -1856,14 +1856,14 @@ fn side_by_side() -> usize {
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
 
-/// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
+/// `VICTORY_MAP_THREADS`: `auto` (`None`) or `1..=32` (default 8).
+fn parse_map_threads(s: &str) -> Result<Option<usize>, &'static str> {
+    if s == "auto" { return Ok(None); }
+    s.parse().ok().filter(|n| (1..=32).contains(n)).map(Some).ok_or("expected 'auto' or 1..=32")
+}
 fn asked_threads() -> Option<usize> {
-    static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
-        match std::env::var("VICTORY_MAP_THREADS") {
-            Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
-        }
-    });
+    static ASKED: LazyLock<Option<usize>> =
+        LazyLock::new(|| crate::env::parse_or("VICTORY_MAP_THREADS", Some(8), parse_map_threads));
     *ASKED
 }
 
@@ -3452,5 +3452,57 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn map_threads_parses_auto_and_range_and_rejects_invalid() {
+        assert_eq!(parse_map_threads("auto"), Ok(None));
+        assert_eq!(parse_map_threads("1"), Ok(Some(1)));
+        assert_eq!(parse_map_threads("8"), Ok(Some(8)));
+        assert_eq!(parse_map_threads("32"), Ok(Some(32)));
+        assert!(parse_map_threads("0").is_err());
+        assert!(parse_map_threads("33").is_err());
+        assert!(parse_map_threads("bogus").is_err());
+        assert!(parse_map_threads("").is_err());
+        assert_eq!(
+            crate::env::parse_var(
+                "VICTORY_MAP_THREADS",
+                Err(std::env::VarError::NotPresent),
+                Some(8),
+                parse_map_threads,
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            crate::env::parse_var(
+                "VICTORY_MAP_THREADS",
+                Ok(" auto ".into()),
+                Some(8),
+                parse_map_threads,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_MAP_THREADS")]
+    fn map_threads_bad_value_stops_start() {
+        let _ = crate::env::parse_var(
+            "VICTORY_MAP_THREADS",
+            Ok("bogus".into()),
+            Some(8),
+            parse_map_threads,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_MAP_THREADS")]
+    fn map_threads_zero_stops_start() {
+        let _ = crate::env::parse_var(
+            "VICTORY_MAP_THREADS",
+            Ok("0".into()),
+            Some(8),
+            parse_map_threads,
+        );
     }
 }

@@ -1,5 +1,5 @@
-# Toggle registry (AGENTS.md rule 2): every environment variable the code under greenfield/ and
-# crates/victory-gpu reads, one per line: NAME KIND [runtime] [note]. Checked by
+# Toggle registry (AGENTS.md rule 2): every environment variable the code under greenfield/,
+# crates/victory-gpu and crates/victory-hle reads, one per line: NAME KIND [runtime] [note]. Checked by
 # greenfield/vkback/tests/policy.rs (`cargo test` in greenfield/vkback): a variable read but not
 # listed fails, and so does an entry no code reads.
 #
@@ -76,10 +76,6 @@ UMEM_UNIX_SO           test   umem-test
 # VICTORY_SHADER_LOOP_LIMIT and the translator's other VICTORY_* switches are read in crates/victory-shader
 # (not walked here); its build.rs lists them (VICTORY_SHADER_SWITCHES) and each one's value keys
 # the shader cache through `translate-dir --fingerprint` (vkback shader.rs `cache_folder`).
-# crates/victory-hle is not walked either: its switches (VICTORY_DSP_CONVOLVE, VICTORY_DSP_GAIN,
-# VICTORY_XMA_DUMP, VICTORY_AUDIO_CAPTURE, ~40 more) stay outside this inventory. Owner, reason and
-# removal of the DSP pair are at their definitions in dsp.rs. Extending the walk to victory-hle and
-# listing its switches is its own change (the policy test fails on an entry nothing in ROOTS reads).
 
 # --- external and test
 CARGO_MANIFEST_DIR               external
@@ -150,13 +146,13 @@ VICTORY_WRITE_SITES                      gpu
 # Listed so the walk sees them; most definitions give a reason but not yet an owner and a removal
 # condition (rule 2): each gets those or is removed (docs/TASKS.md, "victory-hle's switches in the toggle
 # inventory"; the `ab` ones first).
-VICTORY_AUDIO_CAPTURE     debug    audio recorder child process (audio/capture.rs)
-VICTORY_AUDIO_CAPTURE_OF  path     folder for the audio capture
+VICTORY_AUDIO_CAPTURE     debug    audio recorder output WAV path (audio/capture.rs)
+VICTORY_AUDIO_CAPTURE_OF  external PID of the recorded process, set by our own audio capture (audio/capture.rs)
 VICTORY_DSP_CONVOLVE      ab       computed DSP convolutions (0 = off; dsp.rs)
 VICTORY_DSP_GAIN          tune     scale of the computed convolutions (dsp.rs)
-VICTORY_DSTORAGE_HALF     debug    half the DirectStorage reads (probe)
-VICTORY_DSTORAGE_IO       tune     DirectStorage I/O count
-VICTORY_DSTORAGE_LOG      path     DirectStorage request log folder
+VICTORY_DSTORAGE_HALF     debug    1 = auto-submit a DirectStorage queue when half full (dstorage.rs)
+VICTORY_DSTORAGE_IO       tune     DirectStorage file I/O mode: one, handles, overlapped, direct (dstorage.rs)
+VICTORY_DSTORAGE_LOG      path     DirectStorage request log file (dstorage/stream_log.rs)
 VICTORY_DSTORAGE_RETRIES  tune     DirectStorage retry count (default 12)
 VICTORY_DSTORAGE_TRACE    debug    DirectStorage trace level
 VICTORY_EFFICIENCY_MODE   mode     console efficiency mode (CPU scheduling)
@@ -166,7 +162,7 @@ VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
 VICTORY_KEYS              test     scripted key presses (gameinput.rs)
 VICTORY_KEYS_FILE         path     live key-press file (gameinput.rs)
 VICTORY_MAP_LEAN          ab       lean page mapping
-VICTORY_MAP_THREADS       tune     page-mapping thread count
+VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad
 VICTORY_PORT_CONSTANTS    ab       port constants from the title (xmem.rs)
 VICTORY_PROCESS_PRIORITY  tune     title process priority (normal/0)

@@ -285,16 +285,20 @@ enum Io {
 }
 
 impl Io {
+    fn parse(s: &str) -> Result<Io, &'static str> {
+        match s {
+            "one" => Ok(Io::One),
+            "handles" => Ok(Io::Handles),
+            "overlapped" => Ok(Io::Overlapped),
+            "direct" => Ok(Io::Direct),
+            _ => Err("expected one of: one, handles, overlapped, direct"),
+        }
+    }
+
     fn chosen() -> Io {
         static CHOSEN: OnceLock<Io> = OnceLock::new();
         *CHOSEN.get_or_init(|| {
-            let io = match std::env::var("VICTORY_DSTORAGE_IO").as_deref().map(str::trim) {
-                Ok("one") => Io::One,
-                Ok("handles") => Io::Handles,
-                Ok("overlapped") => Io::Overlapped,
-                Ok("direct") => Io::Direct,
-                _ => Io::DEFAULT,
-            };
+            let io = crate::env::parse_or("VICTORY_DSTORAGE_IO", Io::DEFAULT, Io::parse);
             tracing::info!(?io, "dstorage: how files are read (VICTORY_DSTORAGE_IO)");
             io
         })
@@ -649,9 +653,7 @@ impl Scheduler {
 /// first room's walls and one without are compared by).
 fn walls_trace() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_WALLS_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
-    })
+    *ON.get_or_init(|| crate::env::parse_or("VICTORY_WALLS_TRACE", 0, str::parse))
 }
 
 /// The files opened, by the address of our file object, with their paths
@@ -991,9 +993,7 @@ struct Read {
 /// running request writes too; 2: a line for every request.
 fn trace() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    })
+    *ON.get_or_init(|| crate::env::parse_or("VICTORY_DSTORAGE_TRACE", 0, str::parse))
 }
 
 /// When a request was enqueued and submitted, and what its page list held
@@ -1719,9 +1719,7 @@ fn into_pages(
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
     // about 1.5 s in all).
     static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
+    let retries = *RETRIES.get_or_init(|| crate::env::parse_or("VICTORY_DSTORAGE_RETRIES", 12, str::parse));
     let mut written = timed(Stage::Copy, || super::xmem::write_physical(pages, offset, &data[..n]));
     let mut tries = 0;
     while !written && tries < retries {
@@ -2607,5 +2605,50 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn dstorage_io_parses_known_modes_and_rejects_unknown() {
+        assert_eq!(Io::parse("one"), Ok(Io::One));
+        assert_eq!(Io::parse("handles"), Ok(Io::Handles));
+        assert_eq!(Io::parse("overlapped"), Ok(Io::Overlapped));
+        assert_eq!(Io::parse("direct"), Ok(Io::Direct));
+        assert!(Io::parse("").is_err());
+        assert!(Io::parse("directt").is_err());
+        assert_eq!(
+            crate::env::parse_var(
+                "VICTORY_DSTORAGE_IO",
+                Err(std::env::VarError::NotPresent),
+                Io::DEFAULT,
+                Io::parse,
+            ),
+            Io::DEFAULT
+        );
+        assert_eq!(
+            crate::env::parse_var(
+                "VICTORY_DSTORAGE_IO",
+                Ok(" direct ".into()),
+                Io::DEFAULT,
+                Io::parse,
+            ),
+            Io::Direct
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_DSTORAGE_IO")]
+    fn dstorage_io_unknown_value_stops_start() {
+        let _ = crate::env::parse_var(
+            "VICTORY_DSTORAGE_IO",
+            Ok("directt".into()),
+            Io::DEFAULT,
+            Io::parse,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_DSTORAGE_RETRIES")]
+    fn dstorage_retries_bad_value_stops_start() {
+        let _ = crate::env::parse_var("VICTORY_DSTORAGE_RETRIES", Ok("many".into()), 12u32, str::parse);
     }
 }
