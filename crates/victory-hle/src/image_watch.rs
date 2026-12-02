@@ -5,24 +5,58 @@
 //!
 //! `VICTORY_IMAGE_WATCH=used=98d26d8:8,failed=98d26d0:1`: a name, the offset
 //! in the image (hexadecimal) and the bytes (1, 2, 4 or 8).
+//! Owner: victory-hle diagnostics; removal: not planned (diagnostic, off by default).
 
 use std::time::Duration;
 
-struct Word {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Word {
     name: String,
     offset: usize,
     bytes: usize,
 }
 
-/// The words `text` names; what cannot be read of it is left out.
-fn words(text: &str) -> Vec<Word> {
+pub(crate) static WATCH: crate::env::Switch<Vec<Word>> =
+    crate::env::Switch::new("VICTORY_IMAGE_WATCH", Vec::new, parse_words);
+
+/// Parses `VICTORY_IMAGE_WATCH` entries (`name=hex[:1|2|4|8],...`), rejecting
+/// malformed entries loudly (AGENTS.md rule 2).
+fn parse_words(text: &str) -> Result<Vec<Word>, String> {
+    if text.is_empty() {
+        return Err("expected comma-separated name=hex[:1|2|4|8] entries".to_owned());
+    }
     text.split(',')
-        .filter_map(|part| {
-            let (name, rest) = part.trim().split_once('=')?;
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err("empty watch entry".to_owned());
+            }
+            let (name, rest) = part
+                .split_once('=')
+                .ok_or_else(|| format!("entry {part:?}: expected name=offset[:bytes]"))?;
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(format!("entry {part:?}: missing name"));
+            }
             let (offset, bytes) = rest.split_once(':').unwrap_or((rest, "8"));
-            let offset = usize::from_str_radix(offset.trim().trim_start_matches("0x"), 16).ok()?;
-            let bytes = bytes.trim().parse().ok().filter(|n| matches!(n, 1 | 2 | 4 | 8))?;
-            Some(Word { name: name.trim().to_owned(), offset, bytes })
+            let hex = offset.trim();
+            let hex = hex
+                .strip_prefix("0x")
+                .or_else(|| hex.strip_prefix("0X"))
+                .unwrap_or(hex);
+            let offset = usize::from_str_radix(hex, 16)
+                .map_err(|_| format!("entry {part:?}: invalid hex offset"))?;
+            let bytes = bytes
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| matches!(n, 1 | 2 | 4 | 8))
+                .ok_or_else(|| format!("entry {part:?}: bytes must be 1, 2, 4, or 8"))?;
+            Ok(Word {
+                name: name.to_owned(),
+                offset,
+                bytes,
+            })
         })
         .collect()
 }
@@ -48,10 +82,7 @@ fn read(base: usize, word: &Word) -> Option<u64> {
 
 /// Starts watching the image at `base`, if asked for.
 pub(crate) fn start(base: usize) {
-    let Ok(text) = std::env::var("VICTORY_IMAGE_WATCH") else {
-        return;
-    };
-    let words = words(&text);
+    let words = WATCH.get().as_slice();
     if base == 0 || words.is_empty() {
         return;
     }
@@ -86,10 +117,37 @@ mod tests {
 
     #[test]
     fn words_are_read_where_they_are_named() {
-        let all = words("used=98d26d8:8, failed = 0x10:1,odd=3:3,none");
-        assert_eq!(all.len(), 2);
-        assert_eq!((all[0].name.as_str(), all[0].offset, all[0].bytes), ("used", 0x98d_26d8, 8));
-        assert_eq!((all[1].name.as_str(), all[1].offset, all[1].bytes), ("failed", 0x10, 1));
+        let all = parse_words("used=98d26d8:8, failed = 0x10:1, default_size = 0X20").unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            (all[0].name.as_str(), all[0].offset, all[0].bytes),
+            ("used", 0x98d_26d8, 8)
+        );
+        assert_eq!(
+            (all[1].name.as_str(), all[1].offset, all[1].bytes),
+            ("failed", 0x10, 1)
+        );
+        assert_eq!(
+            (all[2].name.as_str(), all[2].offset, all[2].bytes),
+            ("default_size", 0x20, 8)
+        );
+        assert_eq!(
+            WATCH.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(Vec::new())
+        );
+        for bad in [
+            "",
+            "   ",
+            "odd=3:3",
+            "none",
+            "=10:4",
+            "bad=xyz:8",
+            "used=10:8,",
+            "used=0x0x10:8",
+        ] {
+            let err = WATCH.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_IMAGE_WATCH"), "bad {bad:?}: {err}");
+        }
         let memory = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let word = |offset, bytes| Word { name: String::new(), offset, bytes };
         let base = memory.as_ptr() as usize;

@@ -47,6 +47,7 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    victory_hle::env::validate_switches().map_err(anyhow::Error::msg)?;
     if execute {
         check_cpu_features()?;
     }

@@ -1130,22 +1130,29 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// Whether host pads are off for this run: `VICTORY_HOST_PADS=off`, set by the unattended run scripts so a pad
-/// left connected cannot steer them. Not the key script itself: a played session uses one too, to get into the
-/// world, and then the player's pad must work (PR #25 tied it to `VICTORY_KEYS_FILE` and so took the pad away
-/// from every played session).
-fn host_pads_off() -> bool {
-    static OFF: LazyLock<bool> = LazyLock::new(|| host_pads_off_from(std::env::var_os("VICTORY_HOST_PADS").as_deref()));
-    *OFF
+/// Whether host pads are off for this run: `VICTORY_HOST_PADS=off` (`on` or unset keeps them on),
+/// set by the unattended run scripts so a pad left connected cannot steer them. Not the key script
+/// itself: a played session uses one too, to get into the world, and then the player's pad must
+/// work (PR #25 tied it to `VICTORY_KEYS_FILE` and so took the pad away from every played session).
+/// Owner: unattended run scripts; removal: not planned (diagnostic/test option).
+pub(crate) static HOST_PADS: crate::env::Switch<bool> =
+    crate::env::Switch::new("VICTORY_HOST_PADS", || false, parse_host_pads);
+
+fn parse_host_pads(s: &str) -> Result<bool, String> {
+    match s {
+        "off" => Ok(true),
+        "on" => Ok(false),
+        _ => Err("expected 'on' or 'off'".to_owned()),
+    }
 }
 
-fn host_pads_off_from(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| v == "off")
+fn host_pads_off() -> bool {
+    *HOST_PADS.get()
 }
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
-mod host {
+pub(crate) mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -1300,30 +1307,65 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus (key names as [`key_code`]; the stand-in
-    /// pad's table maps them to buttons). And `VICTORY_KEYS_FILE=<file>`: keys
-    /// sent while the title runs, one key name a line appended to the file,
-    /// each held 0.2 s after the one before has been let go for 0.2 s. A line
-    /// `<key> <seconds>` holds the key that long instead (e.g. `Enter 130`: pad A
-    /// held, which skips the prison-cell cutscene after the loading screen).
+    /// pad's table maps them to buttons). Owner: gameinput test/diagnostic
+    /// harness; removal: not planned (test hook).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) static KEYS: crate::env::Switch<Vec<(Duration, Duration, u8)>> =
+        crate::env::Switch::new("VICTORY_KEYS", Vec::new, parse_keys);
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn parse_keys(list: &str) -> Result<Vec<(Duration, Duration, u8)>, String> {
+        if list.is_empty() {
+            return Err("expected comma-separated <seconds>:<key> entries".to_owned());
+        }
+        let parse_time = |entry: &str, t: &str| -> Result<Duration, String> {
+            let secs: f64 = t
+                .trim()
+                .parse()
+                .map_err(|_| format!("entry {entry:?}: invalid time {:?}", t.trim()))?;
+            Duration::try_from_secs_f64(secs)
+                .map_err(|_| format!("entry {entry:?}: invalid time {:?}", t.trim()))
+        };
+        list.split(',')
+            .map(|raw| {
+                let entry = raw.trim();
+                if entry.is_empty() {
+                    return Err("empty key entry".to_owned());
+                }
+                let (at, key) = entry
+                    .split_once(':')
+                    .ok_or_else(|| format!("entry {entry:?}: expected <time>:<key>"))?;
+                let vk = key_code(key)
+                    .ok_or_else(|| format!("entry {entry:?}: unknown key {:?}", key.trim()))?;
+                let (from, to) = match at.split_once('-') {
+                    Some((from, to)) => {
+                        let from = parse_time(entry, from)?;
+                        let to = parse_time(entry, to)?;
+                        if to < from {
+                            return Err(format!("entry {entry:?}: end time precedes start time"));
+                        }
+                        (from, to)
+                    }
+                    None => {
+                        let from = parse_time(entry, at)?;
+                        (from, from + Duration::from_millis(200))
+                    }
+                };
+                Ok((from, to, vk))
+            })
+            .collect()
+    }
+
+    /// Reads scripted keys (`VICTORY_KEYS`) and live keys (`VICTORY_KEYS_FILE`:
+    /// one key name a line appended to the file, each held 0.2 s after the one
+    /// before has been let go for 0.2 s, or `<key> <seconds>`).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = key_code(key)?;
-                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
-                let (from, to) = match at.split_once('-') {
-                    Some((from, to)) => (time(from)?, time(to)?),
-                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
-                };
-                Some((from, to, vk))
-            });
-            (Instant::now(), keys.collect())
-        });
-        let (start, keys) = &*SCRIPT;
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
         let now = start.elapsed();
-        let mut down: Vec<u8> = keys
+        let mut down: Vec<u8> = KEYS
+            .get()
             .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
@@ -1406,11 +1448,16 @@ mod host {
 
     #[test]
     fn only_an_explicit_switch_takes_the_pad_away() {
-        use std::ffi::OsStr;
-        assert!(!super::host_pads_off_from(None));
-        assert!(!super::host_pads_off_from(Some(OsStr::new(""))));
-        assert!(!super::host_pads_off_from(Some(OsStr::new("on"))));
-        assert!(super::host_pads_off_from(Some(OsStr::new("off"))));
+        assert_eq!(
+            super::HOST_PADS.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(false)
+        );
+        assert_eq!(super::HOST_PADS.parse_raw(Ok("on".into())), Ok(false));
+        assert_eq!(super::HOST_PADS.parse_raw(Ok(" off ".into())), Ok(true));
+        for bad in ["", "0", "false", "of"] {
+            let err = super::HOST_PADS.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_HOST_PADS"), "bad {bad:?}: {err}");
+        }
     }
 
     #[test]
@@ -1836,5 +1883,34 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn victory_keys_parses_schedule_and_rejects_malformed() {
+        let parsed = host::parse_keys("30:Enter, 35-37.5:X").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                (Duration::from_secs(30), Duration::from_millis(30_200), 0x0D),
+                (Duration::from_secs(35), Duration::from_millis(37_500), b'X'),
+            ]
+        );
+        assert_eq!(
+            host::KEYS.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(Vec::new())
+        );
+        for bad in [
+            "",
+            "abc:Enter",
+            "5:BadKey",
+            "10-5:Enter",
+            "-1:Enter",
+            "5:Enter,",
+            "no_colon",
+        ] {
+            let err = host::KEYS.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_KEYS"), "bad {bad:?}: {err}");
+        }
     }
 }

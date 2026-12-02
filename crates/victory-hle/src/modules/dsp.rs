@@ -58,19 +58,26 @@ fn convolve_on() -> bool {
 /// fix must be shown to be a correctness fix; PHILOSOPHY: measured, not
 /// guessed), so the textbook value is the default and the doubt is
 /// recorded here. The schedule block's word 0xFFFFACE1 may carry the
-/// hardware's scaling; reading it is the way to settle this. Removed
-/// (made a plain constant) when the hardware's scaling comes from a
+/// hardware's scaling; reading it is the way to settle this. Owner: the DSP
+/// task, docs/TASKS.md "Phone calls, TVs and reverb through the audio DSP".
+/// Removal: made a plain constant when the hardware's scaling comes from a
 /// console reference.
 const GAIN: f32 = 1.0;
 
-fn parse_gain(s: &str) -> Result<f32, &'static str> {
-    let v: f32 = s.parse().map_err(|_| "expected a finite floating-point number")?;
-    v.is_finite().then_some(v).ok_or("expected a finite floating-point number")
+pub(crate) static GAIN_SWITCH: crate::env::Switch<f32> =
+    crate::env::Switch::new("VICTORY_DSP_GAIN", || GAIN, parse_gain);
+
+fn parse_gain(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| "expected a finite positive number".to_owned())?;
+    (v.is_finite() && v > 0.0)
+        .then_some(v)
+        .ok_or_else(|| "expected a finite positive number".to_owned())
 }
 
 fn gain() -> f32 {
-    static GAIN_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *GAIN_SET.get_or_init(|| crate::env::parse_or("VICTORY_DSP_GAIN", GAIN, parse_gain))
+    *GAIN_SWITCH.get()
 }
 
 /// Sum, mean and max of the computed convolutions' per-block compute time,
@@ -669,34 +676,21 @@ mod tests {
     }
 
     #[test]
-    fn dsp_gain_parses_finite_values_and_rejects_invalid() {
+    fn dsp_gain_parses_positive_finite_values_and_rejects_invalid() {
         assert_eq!(parse_gain("1.0"), Ok(1.0));
         assert_eq!(parse_gain("2"), Ok(2.0));
         assert_eq!(parse_gain("0.5"), Ok(0.5));
-        assert!(parse_gain("").is_err());
-        assert!(parse_gain("loud").is_err());
-        assert!(parse_gain("NaN").is_err());
-        assert!(parse_gain("inf").is_err());
-        assert!(parse_gain("-inf").is_err());
+        for bad in ["", "0", "-0.0", "-1.0", "loud", "NaN", "inf", "-inf"] {
+            assert!(parse_gain(bad).is_err(), "expected error for {bad:?}");
+        }
         assert_eq!(
-            crate::env::parse_var("VICTORY_DSP_GAIN", Err(std::env::VarError::NotPresent), GAIN, parse_gain),
-            GAIN
+            GAIN_SWITCH.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok(GAIN)
         );
-        assert_eq!(
-            crate::env::parse_var("VICTORY_DSP_GAIN", Ok(" 2.0 ".into()), GAIN, parse_gain),
-            2.0
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "VICTORY_DSP_GAIN")]
-    fn dsp_gain_bad_value_stops_start() {
-        let _ = crate::env::parse_var("VICTORY_DSP_GAIN", Ok("loud".into()), GAIN, parse_gain);
-    }
-
-    #[test]
-    #[should_panic(expected = "VICTORY_DSP_GAIN")]
-    fn dsp_gain_nan_stops_start() {
-        let _ = crate::env::parse_var("VICTORY_DSP_GAIN", Ok("NaN".into()), GAIN, parse_gain);
+        assert_eq!(GAIN_SWITCH.parse_raw(Ok(" 2.0 ".into())), Ok(2.0));
+        for bad in ["0", "-0.0", "-1.0", "loud", "NaN", "inf"] {
+            let err = GAIN_SWITCH.parse_raw(Ok(bad.into())).unwrap_err();
+            assert!(err.contains("VICTORY_DSP_GAIN"), "{err}");
+        }
     }
 }

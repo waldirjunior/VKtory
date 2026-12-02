@@ -129,10 +129,31 @@ fn client() -> Option<&'static Client> {
 /// 3 GiB; the extra half GiB is room for that set to grow, not used in the measured scenes.
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
+/// Path to the Wine unix library (`VICTORY_UMEM_SO`, default `/tmp/libumem_unix.so`).
+/// Owner: umem/vkback-unix loader; removal: not planned (path switch).
+pub(crate) static SO_PATH: crate::env::Switch<String> = crate::env::Switch::new(
+    "VICTORY_UMEM_SO",
+    || "/tmp/libumem_unix.so".to_owned(),
+    parse_so_path,
+);
+
+fn parse_so_path(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    Ok(s.to_owned())
+}
+
 fn load() -> Option<Client> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libumem_unix.so".into());
+    let so = match SO_PATH.read_env() {
+        Ok(so) => so,
+        Err(err) => {
+            tracing::error!("{err}");
+            return None;
+        }
+    };
     // "/a/b.so" -> "\??\Z:\a\b.so"
     let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
     let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
@@ -632,3 +653,31 @@ pub(crate) fn pool_window(offset: u64, len: usize, missing: impl Fn(u64) -> bool
     Some(p.window + offset as usize)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn umem_so_path_defaults_and_rejects_empty_or_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        assert_eq!(
+            SO_PATH.parse_raw(Err(std::env::VarError::NotPresent)),
+            Ok("/tmp/libumem_unix.so".to_owned())
+        );
+        assert_eq!(
+            SO_PATH.parse_raw(Ok(" /opt/libvkback_unix.so ".into())),
+            Ok("/opt/libvkback_unix.so".to_owned())
+        );
+        let empty_err = SO_PATH.parse_raw(Ok("   ".into())).unwrap_err();
+        assert!(empty_err.contains("VICTORY_UMEM_SO"), "{empty_err}");
+
+        let bad = OsString::from_wide(&[0xD800]);
+        let utf8_err = SO_PATH
+            .parse_raw(Err(std::env::VarError::NotUnicode(bad)))
+            .unwrap_err();
+        assert!(utf8_err.contains("VICTORY_UMEM_SO"), "{utf8_err}");
+        assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
+    }
+}

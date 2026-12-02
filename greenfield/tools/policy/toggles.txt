@@ -129,7 +129,7 @@ VICTORY_TIMELINE                         gpu
 VICTORY_TIMELINE_AT                      gpu
 VICTORY_TIMELINE_FRAMES                  gpu
 VICTORY_TRANSLATOR                       gpu
-VICTORY_UMEM_SO                          gpu
+VICTORY_UMEM_SO                          path   unix library .so path (vklive.rs, umem.rs)
 VICTORY_UPLOAD_LOW                       gpu
 VICTORY_VIEW_GUARD                       gpu
 VICTORY_VIEW_INLINE                      gpu
@@ -151,13 +151,13 @@ VICTORY_AUDIO_CAPTURE_OF  external PID of the recorded process, set by our own a
 VICTORY_DSP_CONVOLVE      ab       computed DSP convolutions (0 = off; dsp.rs)
 VICTORY_DSP_GAIN          tune     scale of the computed convolutions (dsp.rs)
 VICTORY_DSTORAGE_HALF     debug    1 = auto-submit a DirectStorage queue when half full (dstorage.rs)
-VICTORY_DSTORAGE_IO       tune     DirectStorage file I/O mode: one, handles, overlapped, direct (dstorage.rs)
+VICTORY_DSTORAGE_IO       ab       DirectStorage file I/O mode: one, handles, overlapped, direct (dstorage.rs)
 VICTORY_DSTORAGE_LOG      path     DirectStorage request log file (dstorage/stream_log.rs)
-VICTORY_DSTORAGE_RETRIES  tune     DirectStorage retry count (default 12)
-VICTORY_DSTORAGE_TRACE    debug    DirectStorage trace level
-VICTORY_EFFICIENCY_MODE   mode     console efficiency mode (CPU scheduling)
-VICTORY_HOST_PADS         debug    host gamepads (off switch)
-VICTORY_IMAGE_WATCH       debug    image write watch list
+VICTORY_DSTORAGE_RETRIES  tune     DirectStorage retry count (default 12; dstorage.rs)
+VICTORY_DSTORAGE_TRACE    debug    DirectStorage trace level: 0..=2 (dstorage.rs)
+VICTORY_EFFICIENCY_MODE   option   1 = leave Windows efficiency mode to the system (runtime.rs)
+VICTORY_HOST_PADS         debug    host gamepads: on or off (default on; gameinput.rs)
+VICTORY_IMAGE_WATCH       debug    image write watch list: name=hex[:1|2|4|8],... (image_watch.rs)
 VICTORY_INPLACE_COMMIT    ab       in-place commit of title memory
 VICTORY_KEYS              test     scripted key presses (gameinput.rs)
 VICTORY_KEYS_FILE         path     live key-press file (gameinput.rs)
@@ -165,12 +165,12 @@ VICTORY_MAP_LEAN          ab       lean page mapping
 VICTORY_MAP_THREADS       tune     page-mapping thread count (auto or 1..=32, default 8; xmem.rs)
 VICTORY_ONE_PAD           debug    force one gamepad
 VICTORY_PORT_CONSTANTS    ab       port constants from the title (xmem.rs)
-VICTORY_PROCESS_PRIORITY  tune     title process priority (normal/0)
+VICTORY_PROCESS_PRIORITY  option   title process priority: normal/0 or above_normal/1 (runtime.rs)
 VICTORY_RELAUNCHED_FROM   external set by our own relaunch (lifecycle.rs)
 VICTORY_SECTION_WINDOW    ab       section window for page mapping
 VICTORY_STREAM_NOTICE     debug    streaming notice
-VICTORY_STREAM_PRIORITY   tune     streaming thread priority
+VICTORY_STREAM_PRIORITY   debug    streaming thread priority boost (0 = off; xmem.rs)
 VICTORY_TITLE_PRIORITIES  debug    title thread priorities (0 = off)
 VICTORY_UMEM_CPU_PROBE    debug    umem CPU write probe
-VICTORY_WALLS_TRACE       debug    security-walls trace level
+VICTORY_WALLS_TRACE       debug    security-walls trace level: 0..=2 (dstorage.rs)
 VICTORY_XMA_DUMP          path     XMA audio dump folder

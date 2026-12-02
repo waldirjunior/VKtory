@@ -11,7 +11,7 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-pub(crate) mod env;
+pub mod env;
 mod host;
 mod image_watch;
 pub mod loud;
