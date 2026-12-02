@@ -1,5 +1,5 @@
 [workspace]
-members = ["umem-unix", "umem-pe", "vkback-unix"]
+members = ["vkback-unix"]
 resolver = "2"
 
 # The clippy table of the root workspace (Cargo.toml), copied: each workspace needs its own, and

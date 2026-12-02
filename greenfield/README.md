@@ -101,7 +101,7 @@ BO, exports a dma-buf, and mmaps it MAP_FIXED over ranges committed through `Vir
 
 - **Mechanism (no Wine headers, no builtin DLL, no mingw).** `ntdll!NtQueryVirtualMemory` class
   `MemoryWineLoadUnixLibByName` (1002, `dlls/ntdll/unix/virtual.c` + `loader.c: load_unixlib_by_name`): with an explicit path
-  (contains `\` or `/`; NT or DOS path, e.g. `\??\Z:\tmp\x\libumem_unix.so`) it `dlopen`s the .so and returns the address of its exported
+  (contains `\` or `/`; NT or DOS path, e.g. `\??\Z:\tmp\libvkback_unix.so`) it `dlopen`s the .so and returns the address of its exported
   table `__wine_unix_call_funcs`. Calls go through ntdll's exported variable `__wine_unix_call_dispatcher(handle, code, args)`
   (what `WINE_UNIX_CALL` expands to). Entry type `NTSTATUS (*)(void *args)`. The .so needs only to export that symbol.
 - **Headers / source.** Matching tag: Valve branch `experimental_11.0` (Proton Experimental 11.0); read raw from GitHub
@@ -113,21 +113,18 @@ BO, exports a dma-buf, and mmaps it MAP_FIXED over ranges committed through `Vir
 - **Discovery.** Not by DLL path or WINEDLLPATH: the PE side loads the .so by absolute path (env var / config).
   Classic alternative, if a real builtin DLL is ever wanted: PE file with the 16-byte `Wine builtin DLL` signature at
   offset 0x40 (loader.c `build_module`) plus `x86_64-unix/<name>.so` beside it under a `WINEDLLPATH` entry; not needed.
-- **Crates.** `wine/umem-unix` (cdylib, table with hello, create_bo, map_fd, close_fd), `wine/umem-pe` (`umem.dll`: umem_init,
-  umem_hello, umem_create_bo, umem_map_fd, umem_close_fd; `umem-test.exe`).
-  Build: `cargo +1.98.1 build --release -p umem-unix` and `cargo +1.98.1 xwin build --release -p umem-pe --target x86_64-pc-windows-msvc`
-  (inside `greenfield/wine`). Run: `UMEM_UNIX_SO=... PREFIX=<prefix> VICTORY_EXE=<exe> scripts/proton-run.sh run`.
+- **Crates.** `wine/vkback-unix` (`libvkback_unix.so`, the single Wine unix library combining
+  umem and live vkback on one Vulkan device) and `crates/victory-gpu/src/unixgate.rs` (the single
+  PE loader and exit gate), sharing `greenfield/wine/codes.rs`.
+  Build: `tools/build.sh` (or `cargo build --release -p vkback-unix` inside `greenfield/wine`).
 - **Result** (throwaway prefix, GTT and VRAM BOs of 4 MiB): hello returns Linux pid == tid of the calling thread; dma-buf
   mmapped over two `VirtualAlloc(MEM_COMMIT, RW)` ranges succeeds at exactly those addresses; writes via one range are seen via the
   other; `VirtualQuery` still says committed RW; `VirtualProtect` RO and back keeps data; `VirtualFree` of the first leaves
   the second intact. Raw syscalls (ioctl, mmap) from the .so are not trapped, because it is Linux code, not PE code.
-- Next step: link `umem` (the Rust library) into `umem-unix` and make the table entries commit/view/unview/decommit/protect/pool_*,
-  returning GPU addresses to the PE side. The Vulkan device inside the Wine process has to be the same one the D3D12
-  layer uses (or share dma-bufs with it).
 
 ## The title's page pool on umem (`VICTORY_UMEM_POOL=1`, branch greenfield/umem-pool)
 
-No umem API change: it uses `create_pool` / `pool_view` / `unview` / `pool_release` (OP 11/12/8/13) as they are.
+No umem API change: it uses `create_pool` / `pool_view` / `unview` / `pool_release` (`OP_POOL_CREATE` / `OP_POOL_VIEW` / `OP_UNVIEW` / `OP_POOL_RELEASE`) as they are.
 Code: `crates/victory-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_pool`, `hide`, `Section::pool`).
 - One umem pool of 64 GiB of offsets, GTT cached (chunks first shown write-combined go to VRAM since the merge of test-1129b), chunks of `VICTORY_UMEM_POOL_CHUNK_MB`
   (default 4) backed on the first view. Each `XMemAllocatePhysicalPages` allocation gets a chunk-aligned range of

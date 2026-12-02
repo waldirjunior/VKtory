@@ -1,8 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! The Linux (unix) side of the Wine unix library: umem plus its own Vulkan device,
 //! living in the Wine process, and vkback rendering the title's GPU calls live on that same
-//! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). A superset of umem-unix:
-//! `VICTORY_UMEM_SO` may name this library instead. Loaded by the PE side through
+//! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). Loaded by the PE side
+//! (`victory_gpu::unixgate`, path in `VICTORY_UMEM_SO`) through
 //! `NtQueryVirtualMemory(MemoryWineLoadUnixLibByName)`; Wine looks up the exported table
 //! `__wine_unix_call_funcs` and the PE side calls entries through
 //! `__wine_unix_call_dispatcher(handle, code, args)`. An entry is `NTSTATUS (*)(void *args)`.
@@ -17,11 +17,8 @@ include!("../../codes.rs");
 
 type Entry = extern "C" fn(*mut c_void) -> i32;
 
-struct Gpu { queue: vk::Queue, pool: vk::CommandPool }
-
 static MEM: OnceLock<std::sync::Arc<Memory>> = OnceLock::new();
 static BLOCKS: Mutex<Option<HashMap<u64, Block>>> = Mutex::new(None);
-static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 static INIT: Mutex<()> = Mutex::new(());
 
@@ -49,6 +46,7 @@ fn mem() -> Option<&'static Memory> { MEM.get().map(|a| &**a) }
 
 /// Run `f` with the call block; unwinding must not cross into Wine.
 fn entry(args: *mut c_void, f: impl FnOnce(&mut Call, &'static Memory) -> i64) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mem() {
         Some(m) => f(c, m),
@@ -64,84 +62,45 @@ fn blocks() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Block>>> {
     g
 }
 
-extern "C" fn hello(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    c.o[0] = unsafe { libc::getpid() } as u64;
-    c.o[1] = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
-    c.ret = 0;
-    0
-}
-
-extern "C" fn create_bo(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    unsafe {
-        static DRI: OnceLock<i32> = OnceLock::new();
-        let dri = *DRI.get_or_init(|| libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC));
-        if dri < 0 { c.ret = -(*libc::__errno_location() as i64); return 0; }
-        let mut create: [u64; 4] = [c.a[1], 4096, c.a[0], if c.a[0] == 4 { 1 } else { 0 }];
-        let mut r = libc::ioctl(dri, 0xC020_6440u32 as libc::c_ulong as _, create.as_mut_ptr()) as i64;
-        if r == 0 {
-            let mut prime: [u32; 3] = [create[0] as u32, 0x80002, 0xffff_ffff];
-            r = libc::ioctl(dri, 0xC00C_642Du32 as libc::c_ulong as _, prime.as_mut_ptr()) as i64;
-            if r == 0 { r = prime[2] as i32 as i64; }
-        }
-        c.ret = r;
-    }
-    0
-}
-
-extern "C" fn map_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    unsafe {
-        let p = libc::mmap(c.a[3] as *mut c_void, c.a[2] as usize, libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED, c.a[0] as i32, c.a[1] as libc::off_t);
-        c.ret = if p == libc::MAP_FAILED { -(*libc::__errno_location() as i64) } else { p as i64 };
-    }
-    0
-}
-
-extern "C" fn close_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    c.ret = unsafe { libc::close(c.a[0] as i32) } as i64;
-    0
-}
-
 extern "C" fn init(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
     let _g = INIT.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(m) = MEM.get() {
         c.o[0] = m.device_bias();
+        c.o[1] = m.has_capture_replay() as u64;
         c.ret = 0;
         return 0;
     }
     // VKB_PTRACE_ANY=1: any process of this user may attach (yama ptrace_scope 1 allows only
     // ancestors), so eu-stack/gdb can sample native stacks and read memory of a running title.
     if std::env::var_os("VKB_PTRACE_ANY").is_some() {
+        // SAFETY: integer-only prctl allowing ptrace attachment by this user.
         unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
         // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
+        // SAFETY: integer-only prctl marking this process dumpable.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
     }
     // vkback renders on this device: every feature, and the surface extensions.
     let mut cfg = Config { full_features: true, ..Default::default() };
-    if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
-    if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
+    if c.a[1] != 0 {
+        cfg.vram_limit = Some(c.a[1]);
+    }
+    if c.a[2] != 0 {
+        cfg.chunk_size = c.a[2];
+    }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Memory::new(cfg)));
     c.ret = match r {
         Ok(Ok(m)) => {
-            unsafe {
-                let d = m.device();
-                let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(m.queue_family()).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None);
-                let pool = match pool { Ok(p) => p, Err(e) => { c.ret = fail(e.into()); return 0; } };
-                let queue = d.get_device_queue(m.queue_family(), 0);
-                *GPU.lock().unwrap() = Some(Gpu { queue, pool });
-            }
             c.o[1] = m.has_capture_replay() as u64;
             c.o[0] = m.device_bias();
             let _ = MEM.set(std::sync::Arc::new(m));
-            // umem's bind sender (binds.rs `start_bind_sender`): sparse binds go out beside the renderer, not inside a submission.
-            if let Some(m) = MEM.get() { m.start_bind_sender(); }
+            // umem's bind sender (binds.rs `start_bind_sender`): sparse binds go out beside the
+            // renderer, not inside a submission.
+            if let Some(m) = MEM.get() {
+                m.start_bind_sender();
+            }
             0
         }
         Ok(Err(e)) => fail(e),
@@ -159,57 +118,64 @@ fn out_block(c: &mut Call, b: &Block) {
     c.o[5] = b.extents[0].buffer_offset;
 }
 
-extern "C" fn commit(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(k) = kind_of(c.a[0]) else { return -22 };
-        match m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])) {
-            Ok(b) => { out_block(c, &b); blocks().as_mut().unwrap().insert(b.id, b); 0 }
-            Err(e) => fail(e),
-        }
-    })
-}
-
 extern "C" fn commit_attr(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         let Some(k) = Kind::from_xbox_attributes(c.a[0] as u32) else { return 1 };
         match m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])) {
-            Ok(b) => { out_block(c, &b); blocks().as_mut().unwrap().insert(b.id, b); 0 }
+            Ok(b) => {
+                out_block(c, &b);
+                blocks().as_mut().unwrap().insert(b.id, b);
+                0
+            }
             Err(e) => fail(e),
         }
     })
 }
 
-extern "C" fn view(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let b = match blocks().as_ref().unwrap().get(&c.a[0]) { Some(b) => b.clone(), None => return fail(Error::UnknownBlock) };
-        m.view(&b, c.a[1], c.a[2], c.a[3] as usize).map_or_else(fail, |_| 0)
-    })
-}
-
 extern "C" fn unview(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0))
+    // SAFETY: Wine's unix-call dispatcher passes a valid readable `Call`.
+    let flags = unsafe { (*(args as *const Call)).a[2] };
+    if flags & 1 != 0 {
+        // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`, not aliased here.
+        let c = unsafe { &mut *(args as *mut Call) };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            umem::timeline::left_by_failed_remap(c.a[0], c.a[1]);
+            0
+        }));
+        c.ret = r.unwrap_or(-999);
+        return 0;
+    }
+    entry(args, |c, m| {
+        m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
+    })
 }
 
 extern "C" fn decommit(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
-        let b = match blocks().as_mut().unwrap().remove(&c.a[0]) { Some(b) => b, None => return fail(Error::UnknownBlock) };
+        let b = match blocks().as_mut().unwrap().remove(&c.a[0]) {
+            Some(b) => b,
+            None => return fail(Error::UnknownBlock),
+        };
         m.decommit(&b).map_or_else(fail, |_| 0)
     })
-}
-
-extern "C" fn protect(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.protect(c.a[0] as usize, c.a[1], prot_of(c.a[2])).map_or_else(fail, |_| 0))
 }
 
 extern "C" fn pool_create(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         let Some(k) = kind_of(c.a[0]) else { return -22 };
-        match m.create_pool(k, c.a[1], c.a[2]) { Ok(p) => { c.o[0] = p.0; 0 } Err(e) => fail(e) }
+        match m.create_pool(k, c.a[1], c.a[2]) {
+            Ok(p) => {
+                c.o[0] = p.0;
+                0
+            }
+            Err(e) => fail(e),
+        }
     })
 }
 extern "C" fn pool_view(args: *mut c_void) -> i32 {
     // a[4]: 0 = the pool's kind for chunks this view backs, else kind code + 1 (`pool_view_as`).
-    // a[5] bit 0: the caller's own window, not a title address (`host_range`); bit 1: GPU-only (`POOL_VIEW_GPU_ONLY`).
+    // a[5] bit 0: the caller's own window, not a title address (`host_range`); bit 1: GPU-only
+    // (`POOL_VIEW_GPU_ONLY`).
     entry(args, |c, m| {
         if c.a[5] & 1 != 0 {
             m.host_range(c.a[3] as usize, c.a[2]);
@@ -226,96 +192,101 @@ extern "C" fn pool_view(args: *mut c_void) -> i32 {
 extern "C" fn pool_release(args: *mut c_void) -> i32 {
     entry(args, |c, m| m.pool_release(Pool(c.a[0]), c.a[1], c.a[2]).map_or_else(fail, |_| 0))
 }
-extern "C" fn pool_destroy(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.destroy_pool(Pool(c.a[0])).map_or_else(fail, |_| 0))
-}
 extern "C" fn pool_kind(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.pool_chunk_kind(Pool(c.a[0]), c.a[1]).map_or(-1, |k| kind_code(k) as i64))
-}
-
-extern "C" fn locate(args: *mut c_void) -> i32 {
-    entry(args, |c, m| match m.locate(c.a[0] as usize) {
-        Some(l) => {
-            c.o[0] = vk::Handle::as_raw(l.buffer);
-            c.o[1] = l.offset;
-            c.o[2] = l.device_address;
-            c.o[3] = l.remaining;
-            0
-        }
-        None => 1,
+    entry(args, |c, m| {
+        m.pool_chunk_kind(Pool(c.a[0]), c.a[1]).map_or(-1, |k| kind_code(k) as i64)
     })
 }
 
 extern "C" fn stats(args: *mut c_void) -> i32 {
-    entry(args, |c, m| { let s = m.stats(); c.o[0] = s.spills; c.o[1] = s.chunks_created; c.o[2] = s.chunks_freed; c.o[3] = m.device_bias(); 0 })
+    entry(args, |c, m| {
+        let s = m.stats();
+        c.o[0] = s.spills;
+        c.o[1] = s.chunks_created;
+        c.o[2] = s.chunks_freed;
+        c.o[3] = m.device_bias();
+        0
+    })
 }
 extern "C" fn budget(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         let Some(k) = kind_of(c.a[0]) else { return -22 };
         let b = m.budget(k);
-        c.o[0] = b.heap_budget; c.o[1] = b.heap_usage; c.o[2] = b.held; c.o[3] = b.used;
+        c.o[0] = b.heap_budget;
+        c.o[1] = b.heap_usage;
+        c.o[2] = b.held;
+        c.o[3] = b.used;
         0
     })
 }
 
-/// Record and run one command buffer on the shared queue (serialised: queues need external sync).
-fn gpu_run(m: &Memory, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> std::result::Result<(), Error> {
-    let g = GPU.lock().unwrap_or_else(|p| p.into_inner());
-    let g = g.as_ref().ok_or(Error::Setup("no gpu context".into()))?;
-    let d = m.device();
-    unsafe {
-        let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(g.pool).command_buffer_count(1))?[0];
-        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-        f(d, cb);
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_READ);
-        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(), &[mb], &[], &[]);
-        d.end_command_buffer(cb)?;
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-        // The renderer and its submission thread use the same queue; after umem's queued binds.
-        let r = vkback::dev::submit_on(d, g.queue, Some(m), &[cb], None, fence);
-        let r = r.and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
-        d.destroy_fence(fence, None);
-        d.free_command_buffers(g.pool, &[cb]);
-        r?;
-    }
-    Ok(())
-}
-
-extern "C" fn gpu_copy(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let (Some(s), Some(d)) = (m.locate(c.a[0] as usize), m.locate(c.a[1] as usize)) else { return fail(Error::Invalid("address not mapped")) };
-        if s.remaining < c.a[2] || d.remaining < c.a[2] { return fail(Error::Invalid("range crosses mapping")); }
-        gpu_run(m, |dev, cb| unsafe {
-            dev.cmd_copy_buffer(cb, s.buffer, d.buffer, &[vk::BufferCopy { src_offset: s.offset, dst_offset: d.offset, size: c.a[2] }]);
-        }).map_or_else(fail, |_| 0)
-    })
-}
-
-extern "C" fn gpu_fill(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(d) = m.locate(c.a[0] as usize) else { return fail(Error::Invalid("address not mapped")) };
-        if d.remaining < c.a[1] { return fail(Error::Invalid("range crosses mapping")); }
-        gpu_run(m, |dev, cb| unsafe { dev.cmd_fill_buffer(cb, d.buffer, d.offset, c.a[1], c.a[2] as u32) }).map_or_else(fail, |_| 0)
-    })
-}
-
 extern "C" fn last_error(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
+    if c.a[0] == 0 || c.a[1] == 0 {
+        c.ret = 0;
+        return 0;
+    }
     let s = LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let n = s.len().min((c.a[1] as usize).saturating_sub(1));
-    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), c.a[0] as *mut u8, n); *(c.a[0] as *mut u8).add(n) = 0; }
+    // SAFETY: caller provides a writable buffer at `c.a[0]` of `c.a[1] >= 1` bytes, `n < c.a[1]`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), c.a[0] as *mut u8, n);
+        *(c.a[0] as *mut u8).add(n) = 0;
+    }
     c.ret = n as i64;
     0
 }
 
+/// Builds the Wine unix-call dispatch table indexed by `codes.rs` `OP_*`, rejecting duplicate,
+/// out-of-range, or missing entries at compile time.
+const fn build_table(entries: &[(u32, Entry)]) -> [Entry; OP_COUNT] {
+    let mut table: [Option<Entry>; OP_COUNT] = [None; OP_COUNT];
+    let mut i = 0;
+    while i < entries.len() {
+        let (op, f) = entries[i];
+        let idx = op as usize;
+        assert!(idx < OP_COUNT, "call code out of range");
+        assert!(table[idx].is_none(), "duplicate call code");
+        table[idx] = Some(f);
+        i += 1;
+    }
+    let mut out: [Entry; OP_COUNT] = [last_error; OP_COUNT];
+    let mut j = 0;
+    while j < OP_COUNT {
+        match table[j] {
+            Some(f) => out[j] = f,
+            None => panic!("missing call table entry"),
+        }
+        j += 1;
+    }
+    out
+}
+
 #[no_mangle]
-pub static __wine_unix_call_funcs: [Entry; LIVE_OP_COUNT] = [
-    hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
-    pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame,
-];
+pub static __wine_unix_call_funcs: [Entry; OP_COUNT] = build_table(&[
+    (OP_INIT, init),
+    (OP_COMMIT_ATTR, commit_attr),
+    (OP_UNVIEW, unview),
+    (OP_DECOMMIT, decommit),
+    (OP_POOL_CREATE, pool_create),
+    (OP_POOL_VIEW, pool_view),
+    (OP_POOL_RELEASE, pool_release),
+    (OP_POOL_KIND, pool_kind),
+    (OP_STATS, stats),
+    (OP_BUDGET, budget),
+    (OP_CPU_READ_SLOW, cpu_read_slow),
+    (OP_LAST_ERROR, last_error),
+    (OP_LIVE_EVENTS, live_events),
+    (OP_LIVE_STATS, live_stats),
+    (OP_LIVE_DONE, live_done),
+    (OP_LIVE_GUARDS, live_guards),
+    (OP_LIVE_WINDOW, live_window),
+    (OP_LIVE_REMAP, live_remap),
+    (OP_LIVE_REMAPS, live_remaps),
+    (OP_LIVE_HOTKEY, live_hotkey),
+    (OP_LIVE_FRAME, live_frame),
+]);
 
 // ---- vkback live --------------------------------------------------------------------------
 
@@ -537,12 +508,23 @@ fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>
 }
 
 extern "C" fn live_events(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if STOPPED.load(Relaxed) {
             return 1;
         }
-        let data = unsafe { std::slice::from_raw_parts(c.a[0] as *const u8, c.a[1] as usize) }.to_vec();
+        if c.a[0] == 0 || c.a[1] == 0 {
+            c.o[0] = QUEUED.load(Relaxed);
+            return 0;
+        }
+        let len = c.a[1] as usize;
+        if len > isize::MAX as usize {
+            return -22;
+        }
+        // SAFETY: `c.a[0]` is non-null, `len` is non-zero and `<= isize::MAX`, and the caller
+        // keeps the input event batch readable for the duration of this call.
+        let data = unsafe { std::slice::from_raw_parts(c.a[0] as *const u8, len) }.to_vec();
         // Bounded: past 1 GiB queued the title waits (the renderer drops lists long before that).
         while QUEUED.load(Relaxed) > (1 << 30) && !STOPPED.load(Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -566,6 +548,7 @@ extern "C" fn live_events(args: *mut c_void) -> i32 {
 
 /// A page-mapping copy registered, or about to be mapped (`OP_LIVE_REMAP`, vkback maporder.rs).
 extern "C" fn live_remap(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
     let seq = c.a[0];
     c.ret = 0;
@@ -576,12 +559,30 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
             let ranges: Vec<(u64, u64)> = if n == 0 || c.a[1] == 0 {
                 vec![]
             } else {
-                let p = unsafe { std::slice::from_raw_parts(c.a[1] as *const u64, 2 * n) };
+                let Some(words) = n.checked_mul(2) else {
+                    c.ret = -22;
+                    return 0;
+                };
+                if words
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .is_none_or(|b| b > isize::MAX as usize)
+                {
+                    c.ret = -22;
+                    return 0;
+                }
+                // SAFETY: `c.a[1]` is non-null, `words == 2 * n` fits `isize::MAX` bytes, and
+                // the caller provides a readable `u64[2 * n]` range list for this call.
+                let p = unsafe { std::slice::from_raw_parts(c.a[1] as *const u64, words) };
                 p.chunks_exact(2).map(|r| (r[0], r[1])).collect()
             };
             // Deferred only while a renderer runs to release it.
-            let deferred = what == REMAP_DEFERRED && LIVE_TX.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !STOPPED.load(Relaxed);
-            if !vkback::maporder::register(seq, ranges, deferred) || !deferred || what != REMAP_DEFERRED {
+            let deferred = what == REMAP_DEFERRED
+                && LIVE_TX.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+                && !STOPPED.load(Relaxed);
+            if !vkback::maporder::register(seq, ranges, deferred)
+                || !deferred
+                || what != REMAP_DEFERRED
+            {
                 c.ret = 1;
             }
         }
@@ -591,12 +592,29 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
 
 /// The PE remapper's wait for released page-mapping copies (`OP_LIVE_REMAPS`).
 extern "C" fn live_remaps(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
-    if STOPPED.load(Relaxed) {
-        vkback::maporder::stop();
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(c.a[0] as *mut u64, c.a[1] as usize) };
-    c.ret = vkback::maporder::take_released(out, std::time::Duration::from_millis(c.a[2]), c.a[3]) as i64;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if STOPPED.load(Relaxed) {
+            vkback::maporder::stop();
+        }
+        if c.a[0] == 0 || c.a[1] == 0 {
+            return 0;
+        }
+        let len = c.a[1] as usize;
+        if len
+            .checked_mul(std::mem::size_of::<u64>())
+            .is_none_or(|b| b > isize::MAX as usize)
+        {
+            return -22;
+        }
+        // SAFETY: `c.a[0]` is non-null, `len > 0` fits `isize::MAX` bytes, and the caller
+        // provides a writable `u64[len]` buffer for the duration of this call.
+        let out = unsafe { std::slice::from_raw_parts_mut(c.a[0] as *mut u64, len) };
+        vkback::maporder::take_released(out, std::time::Duration::from_millis(c.a[2]), c.a[3])
+            as i64
+    }));
+    c.ret = r.unwrap_or(-999);
     0
 }
 
@@ -636,10 +654,17 @@ extern "C" fn cpu_read_slow(args: *mut c_void) -> i32 {
 
 /// The ranges vkback wants guarded (`vkback::texwatch::GUARD_REQUESTS`).
 extern "C" fn live_guards(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
+    if c.a[0] == 0 || c.a[1] == 0 {
+        c.ret = 0;
+        return 0;
+    }
     let out = c.a[0] as *mut u64;
     let v = vkback::texwatch::take_requests(c.a[1] as usize);
     for (i, &(a, n)) in v.iter().enumerate() {
+        // SAFETY: `out` is non-null (checked above), `i < v.len() <= c.a[1]`, and the caller
+        // provides writable storage for `2 * c.a[1]` `u64` words.
         unsafe {
             *out.add(2 * i) = a;
             *out.add(2 * i + 1) = n;
@@ -757,6 +782,7 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
 }
 
 extern "C" fn live_done(args: *mut c_void) -> i32 {
+    // SAFETY: Wine's unix-call dispatcher passes a valid writable `Call`.
     let c = unsafe { &mut *(args as *mut Call) };
     let (m, cv) = fence_state();
     let out = c.a[0] as *mut u64;
@@ -773,6 +799,10 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
         c.ret = 0;
         return 0;
     }
+    if out.is_null() {
+        c.ret = 0;
+        return 0;
+    }
     if f.ready.is_empty() {
         f = cv.wait_timeout(f, wait).unwrap_or_else(|p| p.into_inner()).0;
     }
@@ -781,6 +811,8 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
         vkback::lat::ev("handed", n as u64, f.ready[0].0);
     }
     for (i, (fence, value)) in f.ready.drain(..n).enumerate() {
+        // SAFETY: `out` is non-null (checked above), `i < n <= cap`, and the caller provides
+        // writable storage for `2 * cap` `u64` words.
         unsafe {
             *out.add(2 * i) = fence;
             *out.add(2 * i + 1) = value;
@@ -788,4 +820,206 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
     }
     c.ret = n as i64;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dispatch_local(op: u32, a: &[u64]) -> Call {
+        let mut call = Call::default();
+        call.a[..a.len()].copy_from_slice(a);
+        let st = __wine_unix_call_funcs[op as usize]((&raw mut call).cast());
+        assert_eq!(st, 0, "op {op} returned non-zero NTSTATUS {st}");
+        call
+    }
+
+    #[test]
+    fn call_table_matches_codes() {
+        assert_eq!(__wine_unix_call_funcs.len(), OP_COUNT);
+        let expected: &[(u32, Entry)] = &[
+            (OP_INIT, init),
+            (OP_COMMIT_ATTR, commit_attr),
+            (OP_UNVIEW, unview),
+            (OP_DECOMMIT, decommit),
+            (OP_POOL_CREATE, pool_create),
+            (OP_POOL_VIEW, pool_view),
+            (OP_POOL_RELEASE, pool_release),
+            (OP_POOL_KIND, pool_kind),
+            (OP_STATS, stats),
+            (OP_BUDGET, budget),
+            (OP_CPU_READ_SLOW, cpu_read_slow),
+            (OP_LAST_ERROR, last_error),
+            (OP_LIVE_EVENTS, live_events),
+            (OP_LIVE_STATS, live_stats),
+            (OP_LIVE_DONE, live_done),
+            (OP_LIVE_GUARDS, live_guards),
+            (OP_LIVE_WINDOW, live_window),
+            (OP_LIVE_REMAP, live_remap),
+            (OP_LIVE_REMAPS, live_remaps),
+            (OP_LIVE_HOTKEY, live_hotkey),
+            (OP_LIVE_FRAME, live_frame),
+        ];
+        assert_eq!(expected.len(), OP_COUNT);
+        for &(op, f) in expected {
+            assert_eq!(
+                __wine_unix_call_funcs[op as usize] as usize, f as usize,
+                "mismatch at op {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninitialised_entries_and_last_error() {
+        for op in [
+            OP_COMMIT_ATTR,
+            OP_UNVIEW,
+            OP_DECOMMIT,
+            OP_POOL_CREATE,
+            OP_POOL_VIEW,
+            OP_POOL_RELEASE,
+            OP_POOL_KIND,
+            OP_STATS,
+            OP_BUDGET,
+            OP_CPU_READ_SLOW,
+        ] {
+            let r = dispatch_local(op, &[]);
+            assert_eq!(r.ret, -1001, "op {op} should report uninitialised");
+        }
+        let mut buf = [0xAAu8; 64];
+        let r = dispatch_local(OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, buf.len() as u64]);
+        let msg = std::str::from_utf8(&buf[..r.ret as usize]).unwrap();
+        assert_eq!(msg, "not initialised");
+        assert_eq!(buf[r.ret as usize], 0);
+
+        // Truncated buffer must still NUL-terminate inside capacity.
+        let mut small = [0xAAu8; 4];
+        let r = dispatch_local(
+            OP_LAST_ERROR,
+            &[small.as_mut_ptr() as u64, small.len() as u64],
+        );
+        assert_eq!(r.ret, 3);
+        assert_eq!(&small, b"not\0");
+
+        // Zero capacity or null buffer must not write out of bounds.
+        assert_eq!(dispatch_local(OP_LAST_ERROR, &[0, 0]).ret, 0);
+        assert_eq!(dispatch_local(OP_LAST_ERROR, &[0, 16]).ret, 0);
+        let mut sentinel = [0xAAu8; 4];
+        let r = dispatch_local(OP_LAST_ERROR, &[sentinel.as_mut_ptr() as u64, 0]);
+        assert_eq!(r.ret, 0);
+        assert_eq!(sentinel, [0xAAu8; 4]);
+    }
+
+    #[test]
+    fn null_and_zero_cap_ffi_buffers_are_safe() {
+        // OP_LAST_ERROR: null ptr / zero cap.
+        let mut byte_sentinel = [0xAAu8; 4];
+        assert_eq!(dispatch_local(OP_LAST_ERROR, &[0, 16]).ret, 0);
+        assert_eq!(
+            dispatch_local(OP_LAST_ERROR, &[byte_sentinel.as_mut_ptr() as u64, 0]).ret,
+            0
+        );
+        assert_eq!(byte_sentinel, [0xAAu8; 4]);
+
+        // OP_LIVE_EVENTS: null ptr or zero len must not construct a slice or spawn the renderer.
+        assert_eq!(dispatch_local(OP_LIVE_EVENTS, &[0, 0]).ret, 0);
+        assert_eq!(dispatch_local(OP_LIVE_EVENTS, &[0, 16]).ret, 0);
+        assert_eq!(
+            dispatch_local(OP_LIVE_EVENTS, &[byte_sentinel.as_ptr() as u64, 0]).ret,
+            0
+        );
+
+        // OP_LIVE_REMAPS: null ptr or zero cap must not construct a slice or touch sentinel.
+        let mut u64_sentinel = [0xDEAD_BEEF_CAFE_BABEu64; 4];
+        assert_eq!(dispatch_local(OP_LIVE_REMAPS, &[0, 0, 0, 0]).ret, 0);
+        assert_eq!(dispatch_local(OP_LIVE_REMAPS, &[0, 4, 0, 0]).ret, 0);
+        assert_eq!(
+            dispatch_local(OP_LIVE_REMAPS, &[u64_sentinel.as_mut_ptr() as u64, 0, 0, 0]).ret,
+            0
+        );
+        assert_eq!(u64_sentinel, [0xDEAD_BEEF_CAFE_BABEu64; 4]);
+
+        // OP_LIVE_GUARDS: null ptr or zero cap must not drain requests or write out.
+        assert_eq!(dispatch_local(OP_LIVE_GUARDS, &[0, 0]).ret, 0);
+        assert_eq!(dispatch_local(OP_LIVE_GUARDS, &[0, 4]).ret, 0);
+        assert_eq!(
+            dispatch_local(OP_LIVE_GUARDS, &[u64_sentinel.as_mut_ptr() as u64, 0]).ret,
+            0
+        );
+        assert_eq!(u64_sentinel, [0xDEAD_BEEF_CAFE_BABEu64; 4]);
+
+        // OP_LIVE_DONE: null ptr with cap > 0 and non-null ptr with cap == 0 must not drain
+        // `f.ready` or write out.
+        {
+            let (m, _) = fence_state();
+            m.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ready
+                .push((0x1234, 7));
+        }
+        assert_eq!(dispatch_local(OP_LIVE_DONE, &[0, 4, 0]).ret, 0);
+        assert_eq!(
+            dispatch_local(OP_LIVE_DONE, &[u64_sentinel.as_mut_ptr() as u64, 0, 0]).ret,
+            0
+        );
+        assert_eq!(u64_sentinel, [0xDEAD_BEEF_CAFE_BABEu64; 4]);
+        let mut out = [0u64; 4];
+        let drained = dispatch_local(OP_LIVE_DONE, &[out.as_mut_ptr() as u64, 2, 0]);
+        assert_eq!(drained.ret, 1);
+        assert_eq!(&out[..2], &[0x1234, 7]);
+
+        // OP_LIVE_REMAP: overflow in `2 * n` returns -22 cleanly.
+        let overflow_n = (usize::MAX / 2 + 1) as u64;
+        let r = dispatch_local(
+            OP_LIVE_REMAP,
+            &[99, u64_sentinel.as_ptr() as u64, overflow_n, REMAP_DEFERRED],
+        );
+        assert_eq!(r.ret, -22);
+    }
+
+    #[test]
+    fn unview_failed_remap_flag_does_not_require_umem_init() {
+        // a2 bit 0 records a failed remap in umem's timeline without unviewing.
+        let r = dispatch_local(OP_UNVIEW, &[0x1_0000_0000, 0x1_0000, 1]);
+        assert_eq!(r.ret, 0);
+    }
+
+    #[test]
+    fn live_entries_work_without_gpu() {
+        let stats = dispatch_local(OP_LIVE_STATS, &[]);
+        assert_eq!(stats.ret, 0);
+        assert_eq!(stats.o, [0; 6]);
+
+        let done = dispatch_local(OP_LIVE_DONE, &[0, 0, 0]);
+        assert_eq!(done.ret, 0);
+        assert_eq!(done.o[0..5], [0; 5]);
+
+        let mut pairs = [0u64; 8];
+        let guards = dispatch_local(OP_LIVE_GUARDS, &[pairs.as_mut_ptr() as u64, 4]);
+        assert_eq!(guards.ret, 0);
+
+        // No renderer thread started: deferred remap is refused (ret 1) so PE maps immediately.
+        let remap = dispatch_local(OP_LIVE_REMAP, &[1, 0, 0, REMAP_DEFERRED]);
+        assert_eq!(remap.ret, 1);
+
+        let hk = dispatch_local(OP_LIVE_HOTKEY, &[0x78]);
+        assert_eq!(hk.ret, 0);
+
+        let frame = dispatch_local(OP_LIVE_FRAME, &[1, 16_000, 1_000, 0, 0, 0]);
+        assert_eq!(frame.ret, 0);
+    }
+
+    #[test]
+    fn kind_and_prot_conversions() {
+        assert_eq!(kind_of(0), Some(Kind::Vram));
+        assert_eq!(kind_of(1), Some(Kind::GttCached));
+        assert_eq!(kind_of(2), Some(Kind::GttWriteCombined));
+        assert_eq!(kind_of(3), None);
+        assert_eq!(kind_code(Kind::Vram), 0);
+        assert_eq!(kind_code(Kind::GttCached), 1);
+        assert_eq!(kind_code(Kind::GttWriteCombined), 2);
+        assert!(matches!(prot_of(0), Prot::None));
+        assert!(matches!(prot_of(1), Prot::Read));
+        assert!(matches!(prot_of(2), Prot::ReadWrite));
+    }
 }

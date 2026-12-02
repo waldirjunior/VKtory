@@ -278,21 +278,68 @@ fn list_commands_go_through_the_tape() {
     assert!(failures.is_empty(), "direct vkCmd calls:\n  {}", failures.join("\n  "));
 }
 
+#[allow(dead_code)]
+mod wine_codes {
+    include!("../../wine/codes.rs");
+}
+
 /// The unix calls' codes have one definition, greenfield/wine/codes.rs, which both sides include
 /// (rule 3). victory-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
-/// codes.rs (2026-11-29): the copy would have sent OP_STATS to OP_GPU_COPY. Fails on a
-/// `const OP_<name>: u32 = <number>` of a codes.rs name anywhere else.
+/// codes.rs (2026-11-29): the copy would have sent OP_STATS to OP_GPU_COPY. Also verifies that
+/// every `pub const OP_*` (except `OP_COUNT`) forms `0..OP_COUNT` with no gaps or duplicates.
 #[test]
 fn unix_call_codes_come_from_codes_rs() {
     let root = repo_root();
     let codes = std::fs::read_to_string(root.join("greenfield/wine/codes.rs")).unwrap();
-    let names: BTreeSet<String> = codes
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("pub const OP_"))
-        .filter_map(|l| l.split(':').next())
-        .map(|n| format!("OP_{n}"))
-        .collect();
-    assert!(names.len() > 20, "codes.rs read: {names:?}");
+    let mut names = BTreeSet::new();
+    let mut values = BTreeSet::new();
+    let mut saw_op_count = false;
+    for (idx, line) in codes.lines().enumerate() {
+        let Some(rest) = line.trim().strip_prefix("pub const OP_") else {
+            continue;
+        };
+        let (suffix, rhs) = rest
+            .split_once(':')
+            .unwrap_or_else(|| panic!("codes.rs:{}: malformed OP_* const: {line}", idx + 1));
+        let name = format!("OP_{}", suffix.trim());
+        if name == "OP_COUNT" {
+            saw_op_count = true;
+            continue;
+        }
+        assert!(
+            names.insert(name.clone()),
+            "codes.rs:{}: duplicate opcode name {name}",
+            idx + 1
+        );
+        let raw_val = rhs
+            .split_once('=')
+            .map(|(_, v)| v.trim().trim_end_matches(';').trim())
+            .unwrap_or_else(|| panic!("codes.rs:{}: missing value for {name}", idx + 1));
+        let val: usize = raw_val.parse().unwrap_or_else(|e| {
+            panic!(
+                "codes.rs:{}: {name} must be an integer literal ({raw_val:?}): {e}",
+                idx + 1
+            )
+        });
+        assert!(
+            values.insert(val),
+            "codes.rs:{}: duplicate opcode number {val} on {name}",
+            idx + 1
+        );
+    }
+    assert!(saw_op_count, "codes.rs is missing pub const OP_COUNT");
+    let expected: BTreeSet<usize> = (0..wine_codes::OP_COUNT).collect();
+    assert_eq!(
+        values,
+        expected,
+        "codes.rs OP_* values must form exact 0..OP_COUNT (OP_COUNT = {})",
+        wine_codes::OP_COUNT
+    );
+    assert_eq!(
+        names.len(),
+        wine_codes::OP_COUNT,
+        "codes.rs OP_* count must equal OP_COUNT"
+    );
     let mut files = sources();
     let mut hle = vec![];
     fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
@@ -323,4 +370,31 @@ fn unix_call_codes_come_from_codes_rs() {
         }
     }
     assert!(failures.is_empty(), "unix call codes outside codes.rs:\n  {}", failures.join("\n  "));
+}
+
+/// One Wine unix library (`vkback-unix`) and one PE loader (`victory_gpu::unixgate`): no second
+/// call table and no second `GetProcAddress("__wine_unix_call_dispatcher")` lookup (rule 3).
+#[test]
+fn one_wine_unix_library_and_loader() {
+    let mut loaders = vec![];
+    let mut tables = vec![];
+    for (rel, text) in sources() {
+        let code = non_test(&rel, &text).join("\n");
+        if code.contains("\"__wine_unix_call_dispatcher\"") {
+            loaders.push(rel.clone());
+        }
+        if code.contains("static __wine_unix_call_funcs") {
+            tables.push(rel);
+        }
+    }
+    assert_eq!(
+        loaders,
+        ["crates/victory-gpu/src/unixgate.rs"],
+        "expected one PE unixlib loader"
+    );
+    assert_eq!(
+        tables,
+        ["greenfield/wine/vkback-unix/src/lib.rs"],
+        "expected one Wine unixlib call table"
+    );
 }

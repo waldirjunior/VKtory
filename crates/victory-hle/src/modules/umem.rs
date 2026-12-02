@@ -1,15 +1,12 @@
 //! `VICTORY_UMEM=1`: title GPU memory is GPU memory (greenfield, `umem`).
 //!
 //! The runtime's GPU-attribute allocations get a dma-buf buffer object (GTT, host cached) mapped over
-//! the committed range, at the same address. The D3D12 path above reads and writes it through the
-//! same CPU pointers as before. The Linux side is `libumem_unix.so` (umem + its own Vulkan device),
-//! loaded into the Wine process by path (`VICTORY_UMEM_SO`) through
-//! `NtQueryVirtualMemory(MemoryWineLoadUnixLibByName)` and called through ntdll's
-//! `__wine_unix_call_dispatcher`.
+//! the committed range, at the same address. The Linux side is `libvkback_unix.so` (umem + vkback
+//! sharing one Vulkan device), loaded once through `victory_gpu::unixgate` (`VICTORY_UMEM_SO`).
 //!
 //! Environment:
-//! - On under Wine (`VICTORY_UMEM=1` until 2026-11-29); `VICTORY_UMEM_SO` the path of the .so
-//!   (default `/tmp/libumem_unix.so`).
+//! - On under Wine; `VICTORY_UMEM_SO` names `libvkback_unix.so` (read in `victory_gpu::unixgate`,
+//!   default `/tmp/libvkback_unix.so`).
 //! - Placement by the title's attributes (umem's kinds; was `UMEM_PLACE=auto`, see [`TITLE_VRAM_MAX`]).
 //! - 8 GiB per allocation and 16 GiB in all: what
 //!   is not taken stays ordinary memory.
@@ -39,34 +36,16 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// The unix library's call codes and argument block: one definition for both sides (they were copied
-/// here by hand until flatimpl renumbered them, 2026-11-29).
-#[allow(dead_code)]
-mod codes {
-    include!("../../../../greenfield/wine/codes.rs");
-}
-use codes::{
-    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
-    OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
+use victory_gpu::unixgate::codes::{
+    self, Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR,
+    OP_POOL_CREATE, OP_POOL_KIND, OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
 };
+use victory_gpu::unixgate::{self, UnixLib};
 
 const MIB: u64 = 1 << 20;
 
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQueryVirtualMemory(process: *mut c_void, at: *const c_void, class: u32, out: *mut c_void, len: usize, returned: *mut usize) -> i32;
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    max: u16,
-    buffer: *const u16,
-}
-
 struct Client {
-    dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32,
-    funcs: u64,
+    lib: &'static UnixLib,
     max_alloc: u64,
     max_total: u64,
 }
@@ -99,7 +78,6 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(super::xmem::on_wine)
 }
 
-
 fn client() -> Option<&'static Client> {
     CLIENT.get_or_init(|| if enabled() { load() } else { None }).as_ref()
 }
@@ -130,58 +108,42 @@ fn client() -> Option<&'static Client> {
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
 fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libumem_unix.so".into());
-    // "/a/b.so" -> "\??\Z:\a\b.so"
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast());
-        let Some(var) = var else {
-            tracing::warn!("umem: ntdll has no __wine_unix_call_dispatcher");
-            return None;
-        };
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess(), (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
-            return None;
-        }
-        let c = Client {
-            dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch),
-            funcs: res[1],
-            // The limits every run set (`VICTORY_UMEM_MAX_ALLOC_MB` / `_MAX_TOTAL_MB`, removed).
-            max_alloc: 8192 * MIB,
-            max_total: 16384 * MIB,
-        };
-        let mut init = Call::default();
-        // umem binds every title byte into sparse windows at `title address + bias` (its only mode since flatimpl;
-        // umem `BIAS_REQUEST`), so a range of title addresses is one GPU range whatever buffer objects back it, and
-        // shaders read title memory by address through the title window. Without it a buffer view over two buffer
-        // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
-        // against vk34 16.0 fps, geometry.md, round 4).
-        init.a[1] = TITLE_VRAM_MAX;
-        let st = victory_gpu::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast());
-        if st != 0 || init.ret != 0 {
-            tracing::warn!(status = st, ret = init.ret, error = %last_error(&c), "umem: init failed");
-            return None;
-        }
-        tracing::info!(%so, capture_replay = init.o[1], device_bias = %format!("{:#x}", init.o[0]), "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)", TITLE_VRAM_MAX / MIB);
-        std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
-        super::cpuprobe::start();
-        Some(c)
+    let lib = unixgate::load()?;
+    let c = Client {
+        lib,
+        // The limits every run set (`VICTORY_UMEM_MAX_ALLOC_MB` / `_MAX_TOTAL_MB`, removed).
+        max_alloc: 8192 * MIB,
+        max_total: 16384 * MIB,
+    };
+    let mut init = Call::default();
+    // umem binds every title byte into sparse windows at `title address + bias` (its only mode since flatimpl;
+    // umem `BIAS_REQUEST`), so a range of title addresses is one GPU range whatever buffer objects back it, and
+    // shaders read title memory by address through the title window. Without it a buffer view over two buffer
+    // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
+    // against vk34 16.0 fps, geometry.md, round 4).
+    init.a[1] = TITLE_VRAM_MAX;
+    // SAFETY: `OP_INIT` takes integer arguments only and writes outputs into `init`.
+    let st = unsafe { c.lib.call(OP_INIT, &mut init) };
+    if st != 0 || init.ret != 0 {
+        tracing::warn!(status = st, ret = init.ret, error = %last_error(&c), "umem: init failed");
+        return None;
     }
+    tracing::info!(
+        so = c.lib.path(),
+        capture_replay = init.o[1],
+        device_bias = %format!("{:#x}", init.o[0]),
+        "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)",
+        TITLE_VRAM_MAX / MIB
+    );
+    std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
+    super::cpuprobe::start();
+    Some(c)
 }
 
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
 /// of `[at, at + len)` is VRAM or write-combined GTT (0.02-0.16 GB/s for the CPU), which the
 /// caller should not read in place. Such reads are counted per caller, with a warning once per
-/// caller per 5 s: "CPU read of VRAM: X MB by <caller>". True without umem (or with a unix
-/// library that cannot tell: umem-unix).
+/// caller per 5 s: "CPU read of VRAM: X MB by <caller>". True without umem.
 pub(crate) fn cpu_read_ok(at: usize, len: usize, caller: &'static str) -> bool {
     let Some(Some(c)) = CLIENT.get() else { return true };
     if call(c, OP_CPU_READ_SLOW, &[at as u64, len as u64]).ret != 1 {
@@ -207,8 +169,8 @@ pub(crate) fn cpu_read_ok(at: usize, len: usize, caller: &'static str) -> bool {
 fn call(c: &Client, op: u32, a: &[u64]) -> Call {
     let mut call = Call::default();
     call.a[..a.len()].copy_from_slice(a);
-    // SAFETY: the dispatcher of ntdll with the table the library exported; `call` outlives it.
-    let st = unsafe { victory_gpu::unixgate::dispatch(c.dispatch, c.funcs, op, (&raw mut call).cast()) };
+    // SAFETY: `call` outlives the call and callers pass arguments matching `op` in `codes.rs`.
+    let st = unsafe { c.lib.call(op, &mut call) };
     if st != 0 {
         call.ret = -0x1000_0000 - i64::from(st);
     }

@@ -7,16 +7,14 @@
 //! queue call (Execute, Signal, Wait, Present) and at 8 MiB. The unix side copies a batch and
 //! returns; its renderer thread replays it on the umem device and shows the title's present source
 //! in the title's own window ([`send_window`]).
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// The unix library's call codes and argument block: one definition for both sides.
-#[allow(dead_code)]
-pub(crate) mod codes {
-    include!("../../../greenfield/wine/codes.rs");
-}
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_STATS, OP_LIVE_WINDOW};
+use crate::unixgate::codes::{
+    self, Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS,
+    OP_LIVE_STATS, OP_LIVE_WINDOW,
+};
+use crate::unixgate::{self, UnixLib};
 /// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
@@ -28,23 +26,6 @@ const WRITTEN: u8 = 9;
 const FLUSH_AT: usize = 256 << 10;
 /// Timestamps written at completion so far.
 static STAMPS: AtomicU64 = AtomicU64::new(0);
-
-struct Client {
-    dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32,
-    funcs: u64,
-}
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQueryVirtualMemory(process: *mut c_void, at: *const c_void, class: u32, out: *mut c_void, len: usize, returned: *mut usize) -> i32;
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    max: u16,
-    buffer: *const u16,
-}
 
 /// `VICTORY_VKBACK_FENCE_LOG=1` (standalone): every queue signal, CPU signal and fence the GPU
 /// reached is logged, to find a fence the title waits for that never moves. Owner: vkback
@@ -61,15 +42,15 @@ fn start_watcher() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("vkback-fences".into()).spawn(|| {
-            let Some(c) = client() else { return };
+            let Some(c) = unixgate::load() else { return };
             let mut pairs = vec![0u64; 2 * 256];
             loop {
                 let mut call = Call::default();
                 call.a[0] = pairs.as_mut_ptr() as u64;
                 call.a[1] = 256;
                 call.a[2] = 50;
-                // SAFETY: the dispatcher of ntdll with the library's table; `call` and `pairs` outlive it.
-                let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
+                // SAFETY: `call` and `pairs` outlive the call; `pairs` holds 256 pairs.
+                let st = unsafe { c.call(OP_LIVE_DONE, &mut call) };
                 if st == crate::unixgate::ENDING {
                     return;
                 }
@@ -107,10 +88,10 @@ fn start_watcher() {
 
 /// Standalone: the unix side's counters (draws, renderer µs, GPU-busy µs, dispatches), totals.
 pub(crate) fn counters() -> Option<[u64; 4]> {
-    let c = client()?;
+    let c = unixgate::load()?;
     let mut call = Call::default();
-    // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_STATS, (&raw mut call).cast()) };
+    // SAFETY: `OP_LIVE_STATS` takes no pointers and writes outputs into `call`.
+    let st = unsafe { c.call(OP_LIVE_STATS, &mut call) };
     (st == 0).then(|| [call.o[3], call.o[4], call.o[5] & ((1 << 40) - 1), call.o[5] >> 40])
 }
 
@@ -153,25 +134,25 @@ fn send_window() {
     if SENT.swap(xid, Relaxed) == xid {
         return;
     }
-    let Some(c) = client() else { return };
+    let Some(c) = unixgate::load() else { return };
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: as above; `rect` is ours.
     unsafe { GetClientRect(hwnd as HWND, &mut rect) };
     let mut call = Call { a: [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0], ..Default::default() };
-    // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_WINDOW, (&raw mut call).cast()) };
+    // SAFETY: `OP_LIVE_WINDOW` takes integer arguments only.
+    let st = unsafe { c.call(OP_LIVE_WINDOW, &mut call) };
     tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
 }
 
 /// The frame flight recorder's note of title present `frame` (vkback frec.rs, `OP_LIVE_FRAME`), on the
-/// title's thread at its Present: one unix call that only stores five words (~1 us). Only once the live
-/// path has loaded the library, as [`hotkey`].
+/// title's thread at its Present: one unix call that only stores five words (~1 us). Only once the
+/// unix library is loaded, as [`hotkey`].
 pub(crate) fn frame_note(frame: u64) {
     // The title thread's CPU time is not taken here: GetThreadTimes under Wine moves in 10 ms ticks
     // (boat30-r1: 0 or multiples of 10 ms); greenfield/tools/frec/schedsamp.py samples every thread's
     // schedstat from outside instead (boat30-2, 2026-11-29).
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let Some(Some(c)) = CLIENT.get() else { return };
+    let Some(c) = unixgate::loaded() else { return };
     let now = std::time::Instant::now();
     let wall = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0, |t| now.duration_since(t).as_micros() as u64);
     let io = [0, 1].map(|i| crate::FRAME_IO[i].swap(0, Relaxed));
@@ -182,8 +163,8 @@ pub(crate) fn frame_note(frame: u64) {
     let misses = crate::shader_cache::counts().1;
     let fresh = misses.saturating_sub(MISSES.swap(misses, Relaxed));
     let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
-    // SAFETY: as in `send`.
-    unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
+    // SAFETY: `OP_LIVE_FRAME` takes integer arguments only.
+    unsafe { c.call(codes::OP_LIVE_FRAME, &mut call) };
 }
 
 /// Standalone: at each present, once a second, the frame line in the host's format.
@@ -222,9 +203,9 @@ pub(crate) fn frame_presented() {
     // line that says it does not run standalone.
     crate::descriptor::sync_line(frames);
     let mut call = Call::default();
-    if let Some(c) = client() {
-        // SAFETY: as in `send`; a1 = 0 asks for the counters.
-        unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
+    if let Some(c) = unixgate::load() {
+        // SAFETY: a1 = 0 asks for counters only (no output buffer pointer).
+        unsafe { c.call(OP_LIVE_DONE, &mut call) };
     }
     let lw: Vec<u64> = LIVE_WAITS.iter().map(|a| a.swap(0, Relaxed)).collect();
     tracing::info!(
@@ -242,33 +223,6 @@ pub(crate) fn frame_presented() {
         call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed)
     );
     *line = Line { since: std::time::Instant::now(), frames: 0, last: now };
-}
-
-static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
-
-fn client() -> Option<&'static Client> {
-    CLIENT.get_or_init(load).as_ref()
-}
-
-fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let so = std::env::var("VICTORY_UMEM_SO").unwrap_or_else(|_| "/tmp/libvkback_unix.so".into());
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess(), (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "vkback live: the unix library did not load");
-            return None;
-        }
-        Some(Client { dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), funcs: res[1] })
-    }
 }
 
 static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -367,15 +321,15 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
 /// Texture writes for vkback (`crate::watch` live guards): takes the ranges vkback wants guarded,
 /// then puts what was written since the last batch in front of this one, so its textures are
 /// filled again before the batch's lists run.
-fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
+fn written_first(c: &UnixLib, b: &mut Vec<u8>, take_written: bool) {
     const CAP: usize = 1024;
     let mut pairs = vec![0u64; 2 * CAP];
     loop {
         let mut call = Call::default();
         call.a[0] = pairs.as_mut_ptr() as u64;
         call.a[1] = CAP as u64;
-        // SAFETY: as in `send`; `pairs` holds `CAP` pairs.
-        let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_GUARDS, (&raw mut call).cast()) };
+        // SAFETY: `pairs` holds `CAP` pairs and outlives the call.
+        let st = unsafe { c.call(OP_LIVE_GUARDS, &mut call) };
         if st != 0 || call.ret <= 0 {
             break;
         }
@@ -409,38 +363,37 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
 /// Page mappings in queue order (`crate::maporder`): registers remap `seq` with its destination
 /// ranges (`what`: codes `REMAP_*`). Whether the unix side took it as deferred (false: map now).
 pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
-    let Some(c) = client() else { return false };
+    let Some(c) = unixgate::load() else { return false };
     let flat: Vec<u64> = ranges.iter().flat_map(|&(a, n)| [a, n]).collect();
     let mut call = Call { a: [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0], ..Default::default() };
-    // SAFETY: as in `send`; `flat` outlives the call.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAP, (&raw mut call).cast()) };
+    // SAFETY: `flat` holds `2 * ranges.len()` words and outlives the call.
+    let st = unsafe { c.call(codes::OP_LIVE_REMAP, &mut call) };
     st == 0 && call.ret == 0 && what == codes::REMAP_DEFERRED
 }
 
 /// The remapper's wait (`OP_LIVE_REMAPS`): reports every number up to `done` mapped, then fills
 /// `out` with released numbers (waiting up to `wait_ms`). None: no unix side, or it is ending.
 pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Option<usize> {
-    let c = client()?;
+    let c = unixgate::load()?;
     let mut call = Call { a: [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0], ..Default::default() };
-    // SAFETY: as in `send`; `out` holds `a1` numbers.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAPS, (&raw mut call).cast()) };
+    // SAFETY: `out` holds `out.len()` words and outlives the call.
+    let st = unsafe { c.call(codes::OP_LIVE_REMAPS, &mut call) };
     (st == 0 && call.ret >= 0).then_some(call.ret as usize)
 }
 
 /// A hotkey went down (`OP_LIVE_HOTKEY`): the unix side only counts it, so any thread may call this.
-/// Only once the live path has loaded the library (the first event batch): this never loads it, so a run
-/// whose `VICTORY_UMEM_SO` is umem-unix (no live calls in its table) never calls past its table.
+/// Only once the unix library has been loaded (never triggers a load from the input poll thread).
 pub(crate) fn hotkey(vk: u8) {
-    let Some(Some(c)) = CLIENT.get() else { return };
+    let Some(c) = unixgate::loaded() else { return };
     let mut call = Call { a: [u64::from(vk), 0, 0, 0, 0, 0], ..Default::default() };
-    // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_HOTKEY, (&raw mut call).cast()) };
+    // SAFETY: `OP_LIVE_HOTKEY` takes integer arguments only.
+    let st = unsafe { c.call(codes::OP_LIVE_HOTKEY, &mut call) };
     tracing::info!(vk = format_args!("{vk:#x}"), status = st, "vkback live: hotkey sent");
 }
 
 /// Whether the unix side is there (vkback live runs the title's GPU work).
 pub(crate) fn live() -> bool {
-    client().is_some()
+    unixgate::load().is_some()
 }
 
 /// Hands what is buffered to the unix side.
@@ -452,7 +405,7 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     if b.is_empty() {
         return;
     }
-    let Some(c) = client() else {
+    let Some(c) = unixgate::load() else {
         b.clear();
         return;
     };
@@ -468,8 +421,8 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     let mut call = Call::default();
     call.a[0] = b.as_ptr() as u64;
     call.a[1] = b.len() as u64;
-    // SAFETY: the dispatcher of ntdll with the library's table; `call` and the buffer outlive it.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_EVENTS, (&raw mut call).cast()) };
+    // SAFETY: `b` holds `call.a[1]` readable bytes and outlives the call.
+    let st = unsafe { c.call(OP_LIVE_EVENTS, &mut call) };
     if st != 0 || call.ret != 0 {
         if REFUSED.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(status = st, ret = call.ret, "vkback live: the renderer refused events (stopped?)");

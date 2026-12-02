@@ -29,7 +29,7 @@ static PENDING: Mutex<BTreeMap<u64, (u64, Vec<PageOp>)>> = Mutex::new(BTreeMap::
 /// A/B of the map-order branch) is gone: it applied every remap ahead of its queue position (boat
 /// a1: 4,985 remaps, 6,641 reads of pages mapped from the future; learnings map-order.md).
 pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u64)]) -> Option<Vec<PageOp>> {
-    use crate::vklive::codes::REMAP_DEFERRED;
+    use crate::unixgate::codes::REMAP_DEFERRED;
     // Into PENDING before the unix side can release it (the renderer sees the event only after this
     // call returns: we are under the event buffer's lock).
     PENDING.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, (pool, ops));
@@ -42,7 +42,7 @@ pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u
     if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::warn!(seq, "page-mapping copy not deferred (no vkback renderer to release it): mapped at the call");
     }
-    crate::vklive::remap(seq, &[], crate::vklive::codes::REMAP_APPLYING);
+    crate::vklive::remap(seq, &[], crate::unixgate::codes::REMAP_APPLYING);
     PENDING.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq).map(|p| p.1)
 }
 
@@ -62,7 +62,7 @@ fn start_remapper() {
                     let job = PENDING.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
                     match job {
                         Some((pool, ops)) => {
-                            crate::vklive::remap(seq, &[], crate::vklive::codes::REMAP_APPLYING);
+                            crate::vklive::remap(seq, &[], crate::unixgate::codes::REMAP_APPLYING);
                             crate::queue::apply_page_mappings(pool, &ops);
                         }
                         // Rule 32: our own bookkeeping; loud.

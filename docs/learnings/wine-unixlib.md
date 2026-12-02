@@ -1,9 +1,11 @@
 # Linux code inside Wine/Proton
 
-## Current state (2026-12-01)
+## Current state (2026-12-02)
 
-- Settled: all Linux work (mmap, ioctl, Vulkan) runs in a Wine unix library loaded by name
-  (class 1002), with no Wine headers; umem and vkback share one Vulkan device there.
+- Settled: all Linux work (mmap, ioctl, Vulkan) runs in one Wine unix library (`greenfield/wine/vkback-unix`,
+  loaded once by `victory_gpu::unixgate` via class 1002, with one shared `greenfield/wine/codes.rs` table and
+  no Wine headers); umem and vkback share one Vulkan device there. The older `umem-unix` / `umem-pe` pair is
+  folded in.
 - Settled: Wine's MEM_DECOMMIT/MEM_RELEASE would clobber umem mappings, so victory-hle's xmem
   hooks keep Wine off umem ranges.
 - Settled (2026-11-27): no thread may be inside a unix call when the process ends, or Rust aborts
@@ -23,7 +25,9 @@
 - A Wine unix library works under Proton Experimental 11 with **no Wine headers
   and no builtin DLL**. The PE side calls `NtQueryVirtualMemory` with class 1002
   (MemoryWineLoadUnixLibByName) and the `.so` path, then calls through
-  `__wine_unix_call_dispatcher`. Crates: `greenfield/wine` (umem-unix, umem-pe).
+  `__wine_unix_call_dispatcher`. Crates: `greenfield/wine` (umem-unix, umem-pe) — *Superseded
+  2026-12-02:* folded into `greenfield/wine/vkback-unix` and `victory_gpu::unixgate` (see Current
+  state above).
 - It is thread-safe from 8 PE threads at once (umem stress test).
 - A unix library can own its own Vulkan device next to vkd3d's. For the Vulkan
   backend, umem and vkback must share ONE device, so the GPU can read umem
